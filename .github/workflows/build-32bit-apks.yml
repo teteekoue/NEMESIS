@@ -239,6 +239,22 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - name: Emulator precheck (SDK image availability)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SDKM=$(command -v sdkmanager || find /usr/local/lib/android -name sdkmanager -type f 2>/dev/null | head -n1)
+          {
+            echo "sdkmanager: ${SDKM:-not on PATH}"
+            echo "ANDROID_HOME=${ANDROID_HOME:-} ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-}"
+            ls /usr/local/lib/android/sdk/system-images 2>/dev/null || true
+            if [ -n "${SDKM:-}" ]; then
+              "$SDKM" --version 2>&1 | head -n 3
+              "$SDKM" --list 2>/dev/null | grep -E "system-images;android-27;(default|google_apis);x86_64" || echo "API27 x86_64 image NOT listed"
+            fi
+          } > emulator-precheck.log 2>&1 || true
+          cat emulator-precheck.log
+          python3 scripts/ci/post_commit_comment.py "Emulator precheck (API 27 x86_64 image)" emulator-precheck.log || true
       - name: Install x86 APK and install Alpine + Debian on API 27 emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -252,7 +268,9 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio
           script: |
-            set -euo pipefail
+            set -eu
+            echo "emulator script start: $(pwd)"
+            ls -la dist-x86/
             APP_APK=$(ls dist-x86/NEMESIS-*-x86.apk)
             TEST_APK=$(ls dist-x86/nemesis-x86-androidTest.apk)
             echo "App APK: $APP_APK"
@@ -278,6 +296,22 @@ jobs:
               "$RUNNER" | tee instrumented-debian.log
             grep -q "OK (1 test)" instrumented-debian.log
             echo "EMULATOR TESTS OK: Alpine and Debian installed and executed in the x86 APK"
+      - name: Emulator failure diagnostics
+        if: failure()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "== emulator log files =="
+            find "$HOME/.android" -name "*.log" -o -name "hardware-qemu.ini" 2>/dev/null | head -n 20
+            for f in "$HOME"/.android/avd/*.avd/*.log; do
+              [ -f "$f" ] && { echo "--- $f (tail) ---"; tail -n 60 "$f"; }
+            done
+            echo "== adb devices =="
+            adb devices 2>&1 || true
+          } > emulator-diag.log 2>&1 || true
+          cat emulator-diag.log
+          python3 scripts/ci/post_commit_comment.py "Emulator x86 job failure diagnostics" emulator-diag.log || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -285,6 +319,8 @@ jobs:
           path: |
             instrumented-32bit.log
             instrumented-debian.log
+            emulator-precheck.log
+            emulator-diag.log
           retention-days: 30
           if-no-files-found: ignore
 
