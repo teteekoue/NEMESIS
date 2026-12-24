@@ -87,6 +87,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      # Chaquopy builds the app's Python requirements with a host Python 3.11
+      # ("Couldn't find Python 3.11" otherwise: stock runners ship 3.12).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Cache Gradle
         uses: actions/cache@v4
         with:
@@ -136,8 +141,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
-          ./gradlew --no-daemon --stacktrace -PnemesisAbis=${{ matrix.abi }} :app:assembleRelease > "gradle-release-${{ matrix.abi }}.log" 2>&1
-          code=$?
+          code=1
+          for attempt in 1 2; do
+            ./gradlew --no-daemon --stacktrace -PnemesisAbis=${{ matrix.abi }} :app:assembleRelease > "gradle-release-${{ matrix.abi }}.log" 2>&1
+            code=$?
+            [ "$code" -eq 0 ] && break
+            echo "Gradle attempt $attempt failed (exit $code); retrying once after a pause..."
+            sleep 20
+          done
           tail -n 80 "gradle-release-${{ matrix.abi }}.log"
           if [ "$code" -ne 0 ]; then
             {
@@ -158,8 +169,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
-          ./gradlew --no-daemon --stacktrace -PnemesisAbis=${{ matrix.abi }} -PnemesisTestBuildType=release :app:assembleReleaseAndroidTest > "gradle-androidtest-${{ matrix.abi }}.log" 2>&1
-          code=$?
+          code=1
+          for attempt in 1 2; do
+            ./gradlew --no-daemon --stacktrace -PnemesisAbis=${{ matrix.abi }} -PnemesisTestBuildType=release :app:assembleReleaseAndroidTest > "gradle-androidtest-${{ matrix.abi }}.log" 2>&1
+            code=$?
+            [ "$code" -eq 0 ] && break
+            echo "Gradle attempt $attempt failed (exit $code); retrying once after a pause..."
+            sleep 20
+          done
           tail -n 80 "gradle-androidtest-${{ matrix.abi }}.log"
           if [ "$code" -ne 0 ]; then
             {
