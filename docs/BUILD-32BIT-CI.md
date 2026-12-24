@@ -21,18 +21,20 @@ réelle du processus (`armeabi-v7a` → Alpine `armhf`, Debian `arm` ;
 
 Actions du dépôt → **Build 32-bit APKs (armeabi-v7a + x86)** → *Run workflow* :
 
-- `publish_release=true` : crée une **pré-version** GitHub
-  (`v0.1.0-beta.18-32bit.<run>`) avec les deux APK et `SHA256SUMS.txt` —
-  ce sont les liens de téléchargement à donner aux testeurs.
-- `run_emulator_tests=true` : en plus des builds, joue le test instrumenté
-  sur un émulateur API 27 `x86_64` (voir ci-dessous).
+- `run_emulator_tests=true` : en plus des builds, joue les tests
+  instrumentés sur un émulateur API 29 `x86_64` démarré manuellement
+  (voir ci-dessous).
 
-Un `push` sur `main` relance les builds (artefacts du run), sans publication
-ni émulateur. Un `push` sur une branche de session `arena/*` lance en plus
-l'émulateur et publie la pré-version : `workflow_dispatch` n'est disponible
-que pour un workflow déjà sur la branche par défaut, donc tant que cette
-branche de session n'est pas mergée dans `main`, le `push` est le chemin de
-déclenchement complet.
+**Aucune release GitHub n'est créée par ce workflow** (décision du
+24 décembre 2026) : les deux APK sont livrées uniquement en **artefacts du
+run** (page du run Actions → section *Artifacts* → `nemesis-32bit-<abi>`),
+avec `SHA256SUMS.txt` dans chaque artefact.
+
+Un `push` sur `main` relance les builds (artefacts du run), sans émulateur.
+Un `push` sur une branche de session `arena/*` lance en plus l'émulateur :
+`workflow_dispatch` n'est disponible que pour un workflow déjà sur la
+branche par défaut, donc tant que cette branche de session n'est pas
+mergée dans `main`, le `push` est le chemin de déclenchement complet.
 
 ## Ce qui est vérifié automatiquement
 
@@ -49,7 +51,7 @@ déclenchement complet.
    (ARM=40, x86=3), présence PRoot + Chaquopy, `versionCode`/`versionName`,
    `native-code` unique via `aapt2`, signature `apksigner` (empreinte du
    certificat publiée dans le résumé de vérification).
-3. **Émulateur `x86` (`emulator-x86`)** — l'APK `x86` release et son APK
+3. **Émulateur `x86` (`emulator-x86`)** — émulateur API 29 `google_apis` x86_64 démarré manuellement (KVM, log de boot capturé) ; l'APK `x86` release et son APK
    d'instrumentation release (même signature) sont installées sur un
    émulateur Android 8.1/API 27, puis
    `ProotDistro32BitInstrumentedTest` installe **Alpine puis Debian par le
@@ -81,7 +83,7 @@ Le workflow signe avec les secrets du dépôt si présents :
 ( défaut `upload`, l'alias attendu par `app/build.gradle.kts`).
 
 Sans ces secrets, il génère une clé CI **éphémère** pour le run : les APK
-s'installent sur un appareil vierge et les deux APK d'une même release
+s'installent sur un appareil vierge et les deux APK d'un même run
 partagent la même clé, mais elles ne peuvent pas être installées
 par-dessus un build signé avec une autre clé — notamment pas par-dessus
 l'officielle beta.17.1 (certificat historique

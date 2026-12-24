@@ -559,9 +559,9 @@ def _session_mounts(guest,tmp,distro):
             f=stack.enter_context(tempfile.NamedTemporaryFile(dir=tmp,prefix='dns-'))
             f.write(''.join('nameserver '+ip+'\n' for ip in dns).encode('ascii'));f.flush()
             binds+=['-b',f.name+':/etc/resolv.conf']
-        if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
+        if distro=='alpine' and _ANDROID_ABI in ('armeabi-v7a','x86'):
             from alpine_install_transport import session_repositories
-            binds+=stack.enter_context(session_repositories(guest,tmp,'armhf'))
+            binds+=stack.enter_context(session_repositories(guest,tmp,SPECS['alpine']['arches'][_ANDROID_ABI][0]))
         yield binds
 
 
@@ -782,7 +782,7 @@ def _bootstrap_tools(distro, guest, progress=None):
     args = _guest_args(guest,command,libs)
     import contextlib
     transport=contextlib.nullcontext(None)
-    if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
+    if distro=='alpine' and _ANDROID_ABI in ('armeabi-v7a','x86'):
         from alpine_install_transport import repositories
         transport=repositories(guest,SPECS['alpine']['arches'][_ANDROID_ABI][0])
     with transport as repo:
@@ -792,11 +792,22 @@ def _bootstrap_tools(distro, guest, progress=None):
         # (sudo 04754 instead of 04755); do not change sudo permissions by hand to compensate.
         # Do not let an inherited host proxy consume the guest's loopback-only mirror URL.
         package_env={k:v for k,v in env.items() if k.lower() not in ('http_proxy','https_proxy','all_proxy')} if repo else env
-        completed = subprocess.run(args, env=package_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   timeout=1800, check=False)
-    output = completed.stdout.decode("utf-8", "replace")
-    if repo:output=re.sub(r'http://127\.0\.0\.1:[0-9]+/[a-f0-9]{32}/','[relais Alpine local]/',output)
-    log_path = _append_log(distro, "packages", output)
+        # One transient index/package fetch failure must not fail the whole install
+        # (observed on x86: a single 'temporary error' fetching main/APKINDEX made
+        # every main package 'no such package', exit 34). The command is idempotent:
+        # apk/apt resume from their caches and the identity step tolerates an
+        # existing nemesis account. Retry the whole attempt up to 3 times.
+        completed=None; output=''; log_path=''
+        for attempt in range(1,4):
+            if attempt>1 and progress: progress('packages',76,'Nouvelle tentative d\u2019installation des paquets (%d/3)\u2026' % attempt)
+            completed = subprocess.run(args, env=package_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       timeout=1800, check=False)
+            output = completed.stdout.decode('utf-8', 'replace')
+            if repo:output=re.sub(r'http://127\.0\.0\.1:[0-9]+/[a-f0-9]{32}/','[relais Alpine local]/',output)
+            log_path = _append_log(distro, 'packages-%d' % attempt, output)
+            if completed.returncode==0: break
+            if attempt<3 and progress: progress('packages',76,'Echec de la tentative %d (code %d) ; nouvel essai\u2026' % (attempt,completed.returncode))
+    _append_log(distro, 'packages', output)
     if completed.returncode != 0:
         # On conserve le DÉBUT de la sortie : les diagnostics de PRoot
         # (« Detected broken PTRACE_POKEDATA », « ptrace(POKEDATA) »…) y sont

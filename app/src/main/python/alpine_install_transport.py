@@ -1,4 +1,4 @@
-"""Temporary loopback package mirror for ARM32 PRoot installation. Only signed Alpine v3.22 files;
+"""Temporary loopback package mirror for 32-bit PRoot installation. Only signed Alpine v3.22 files;
 Android's Python verifies HTTPS to the official repository. No upstream HTTP, redirects or guest headers.
 """
 import contextlib,http.server,os,re,secrets,socketserver,ssl,tempfile,threading,urllib.error,urllib.request
@@ -10,7 +10,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 @contextlib.contextmanager
 def mirror(arch):
-    if arch not in ('armhf','armv7'):raise ValueError('Architecture du relais non prise en charge')
+    if arch not in ('armhf','armv7','x86'):raise ValueError('Architecture du relais non prise en charge')
     stem='/'+secrets.token_hex(16)+'/';rule=re.compile(r'(main|community)/'+re.escape(arch)+r'/(?:APKINDEX\.tar\.gz|[A-Za-z0-9][A-Za-z0-9._+~-]{0,220}\.apk)\Z',re.ASCII)
     url='https://dl-cdn.alpinelinux.org/alpine/v3.22/';tls=ssl.create_default_context(cafile=certifi.where());slots=threading.BoundedSemaphore(5)
     class Server(socketserver.ThreadingMixIn,http.server.HTTPServer):

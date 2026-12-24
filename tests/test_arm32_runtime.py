@@ -41,6 +41,20 @@ class GuestLaunch(unittest.TestCase):
             d=pathlib.Path(t);(d/'etc/apk').mkdir(parents=True);(d/'etc/apk/repositories').write_text('https://mirror.example/\n')
             with patch.object(transport,'mirror',side_effect=AssertionError('unneeded listener')),transport.session_repositories(d,d,'armhf') as mounts:self.assertEqual(mounts,[])
 
+    def test_x86_session_mounts_use_loopback_mirror(self):
+        # Regression (real-device x86 failure, exit 34): a single transient
+        # guest fetch of main/APKINDEX made every main package unavailable.
+        # x86 Alpine sessions must use the host-fed loopback mirror like ARM32.
+        with tempfile.TemporaryDirectory() as t:
+            d=pathlib.Path(t);g=d/'g';scratch=d/'tmp';scratch.mkdir();(g/'etc/apk').mkdir(parents=True)
+            conf=g/'etc/apk/repositories';original=b'https://dl-cdn.alpinelinux.org/alpine/v3.22/main\nhttps://dl-cdn.alpinelinux.org/alpine/v3.22/community\n';conf.write_bytes(original)
+            with patch.object(rt,'_ANDROID_ABI','x86'),patch.object(rt,'_dns_now',return_value=[]):
+                with rt._session_mounts(g,scratch,'alpine') as mounts:
+                    self.assertEqual(len(mounts),2)
+                    body=pathlib.Path(mounts[1].rsplit(':',1)[0]).read_bytes()
+                    self.assertIn(b'http://127.0.0.1:',body);self.assertIn(b'/main',body);self.assertIn(b'/community',body)
+                self.assertEqual(conf.read_bytes(),original);self.assertEqual(list(scratch.iterdir()),[])
+
     def test_upgrade_marker_requires_real_interpreters(self):
         with tempfile.TemporaryDirectory() as t, patch.object(rt,'_ANDROID_ABI','armeabi-v7a'):
             g=pathlib.Path(t)/'alpine-3.22.8-armhf';g.mkdir();(g/'.nemesis-toolchain-v3').write_text('3');self.assertFalse(rt._toolchain_ready(g));rt._mark_toolchain_ready(g);self.assertTrue(rt._toolchain_ready(g))

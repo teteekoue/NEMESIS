@@ -2,9 +2,9 @@
 # emulator, that Alpine and Debian download + install through the app itself.
 #
 # Manual run:  Actions -> "Build 32-bit APKs" -> Run workflow
-#   - publish_release=true  creates a prerelease with both APKs (download links)
-#   - run_emulator_tests=true additionally installs Alpine + Debian on an
-#     API 27 x86_64 emulator (the x86 APK runs there as a 32-bit process)
+# This workflow NEVER creates a GitHub release: the two APKs are delivered
+# as run artifacts (Actions run page -> Artifacts). Pushes to arena/*
+# session branches run the full pipeline including the emulator job.
 #
 # Signing: uses repository secrets NEMESIS_KEYSTORE_BASE64 /
 # NEMESIS_KEYSTORE_PASSWORD / NEMESIS_KEY_PASSWORD (alias NEMESIS_KEY_ALIAS,
@@ -18,17 +18,13 @@ name: Build 32-bit APKs (armeabi-v7a + x86)
 on:
   workflow_dispatch:
     inputs:
-      publish_release:
-        description: "Publish a GitHub prerelease with both APKs"
-        type: boolean
-        default: true
       run_emulator_tests:
         description: "Install Alpine + Debian on an emulator with the x86 APK"
         type: boolean
         default: true
   push:
     # main: builds only (artifacts). Session branches (arena/*): full run +
-    # prerelease, because workflow_dispatch is only available for workflows
+    # emulator job, because workflow_dispatch is only available for workflows
     # already on the default branch.
     branches: [main, "arena/**"]
     paths-ignore: ["**.md"]
@@ -369,75 +365,3 @@ jobs:
             emulator-run.log
           retention-days: 30
           if-no-files-found: ignore
-
-  publish:
-    name: "Publish prerelease with both APKs"
-    needs: [verify-host, build, emulator-x86]
-    if: always() && needs.build.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.publish_release) || (github.event_name == 'push' && startsWith(github.ref_name, 'arena/')))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: nemesis-32bit-*
-          merge-multiple: true
-          path: dist-assets
-      - name: Prepare release notes and checksums
-        env:
-          EMULATOR_RESULT: ${{ needs.emulator-x86.result }}
-          VERIFY_RESULT: ${{ needs.verify-host.result }}
-        run: |
-          set -euo pipefail
-          ls -la dist-assets
-          cd dist-assets
-          rm -f nemesis-*-androidTest.apk
-          sha256sum NEMESIS-*-armeabi-v7a.apk NEMESIS-*-x86.apk > SHA256SUMS.txt || true
-          cat SHA256SUMS.txt
-          cd ..
-          VERSION_NAME=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
-          {
-            echo "# NEMESIS v${VERSION_NAME} — builds 32 bits (CI)"
-            echo
-            echo "Premiers APK 32 bits construits par GitHub Actions pour ce dépôt :"
-            echo "un APK par architecture, à installer selon le matériel — ne pas mélanger."
-            echo
-            echo "| Fichier | Architecture | Appareils |"
-            echo "|---|---|---|"
-            echo "| \`NEMESIS-v${VERSION_NAME}-32bit-armeabi-v7a.apk\` | ARM 32 bits (\`armeabi-v7a\`) | Téléphones ARMv7a |"
-            echo "| \`NEMESIS-v${VERSION_NAME}-32bit-x86.apk\` | Intel 32 bits (\`x86\`) | Chromebooks / émulateurs Intel en processus 32 bits |"
-            echo
-            echo "Android 8.0 / API 26 minimum. Signature : voir l'empreinte du certificat ci-dessous"
-            echo "(les APK de cette release sont signées avec la même clé entre elles)."
-            echo
-            echo "## Vérifications automatiques"
-            echo
-            echo "- Jobs\`verify-host\` : **${VERIFY_RESULT}** — téléchargement des 4 rootfs (Alpine x86/armhf, Debian i686/arm), SHA-256 épinglés vérifiés, présence de tous les paquets dans les index officiels."
-            echo "- Job émulateur x86 (API 27, installation Alpine **et** Debian par l'application elle-même, commandes exécutées dans chaque invité) : **${EMULATOR_RESULT}**."
-            echo "- APK vérifiées avant publication : ABI native unique 32 bits, ELF 32 bits uniquement, signature \`apksigner\`."
-            echo
-            echo "## Limite connue"
-            echo
-            echo "L'APK \`armeabi-v7a\` est vérifiée statiquement (binaires, rootfs \`armhf\`, dépôts) mais n'a pas tourné sur un téléphone ARM32 dans GitHub Actions : à tester sur l'appareil ARM concerné (Paramètres → Environnements d'exécution → Installer Alpine puis Debian). En cas d'échec, conserver le journal d'installation affiché par l'application."
-            echo
-            echo "## SHA-256"
-            echo
-            echo '```'
-            cat dist-assets/SHA256SUMS.txt
-            echo '```'
-            echo
-            echo "Commit : ${{ github.sha }} — workflow run ${{ github.run_number }}"
-          } > RELEASE_NOTES.md
-          cat RELEASE_NOTES.md
-      - name: Create prerelease
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v0.1.0-beta.18-32bit.${{ github.run_number }}
-          name: "NEMESIS v0.1.0-beta.18 — 32-bit (armeabi-v7a + x86)"
-          prerelease: true
-          body_path: RELEASE_NOTES.md
-          files: |
-            dist-assets/NEMESIS-*.apk
-            dist-assets/SHA256SUMS.txt
