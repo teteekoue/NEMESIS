@@ -252,7 +252,8 @@ jobs:
             ls /usr/local/lib/android/sdk/system-images 2>/dev/null || true
             if [ -n "${SDKM:-}" ]; then
               "$SDKM" --version 2>&1 | head -n 3
-              "$SDKM" --list 2>/dev/null | grep -E "system-images;android-27;(default|google_apis);x86_64" || echo "API27 x86_64 image NOT listed"
+              "$SDKM" --list 2>/dev/null | grep -E "system-images;android-(27|28|29|30|31|32);(default|google_apis);x86_64" || echo "no API<=32 x86_64 image listed"
+              ls -la /dev/kvm 2>&1; egrep -c "(vmx|svm)" /proc/cpuinfo 2>/dev/null || true
             fi
           } > emulator-precheck.log 2>&1 || true
           cat emulator-precheck.log
@@ -260,15 +261,15 @@ jobs:
       - name: Install x86 APK and install Alpine + Debian on API 27 emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 27
+          api-level: 30
           target: default
           arch: x86_64
           profile: Nexus 5
           cores: 4
           ram-size: 2048M
-          emulator-boot-timeout: 900
+          emulator-boot-timeout: 1200
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio
+          emulator-options: -no-window -gpu off -no-snapshot -no-audio
           script: |
             set -eu
             LOG=emulator-script.log
@@ -307,7 +308,8 @@ jobs:
         run: |
           {
             echo "== emulator log files =="
-            find "$HOME/.android" -name "*.log" -o -name "hardware-qemu.ini" 2>/dev/null | head -n 20
+            find "$HOME/.android" "${ANDROID_AVD_HOME:-/nonexistent}" "$RUNNER_TEMP" /tmp -name "*.log" 2>/dev/null | head -n 20
+            ls -la "$HOME/.android/avd" 2>/dev/null || true
             for f in "$HOME"/.android/avd/*.avd/*.log; do
               [ -f "$f" ] && { echo "--- $f (tail) ---"; tail -n 60 "$f"; }
             done
