@@ -1,0 +1,24 @@
+<resources>
+  <style name="NemesisStudio" parent="android:style/Theme.Material.Light.NoActionBar">
+    <item name="android:colorAccent">#1E90E8</item>
+    <item name="android:colorControlActivated">#1E90E8</item>
+    <item name="android:colorControlHighlight">#221E90E8</item>
+    <item name="android:windowBackground">#F4F9FD</item>
+    <item name="android:windowLightStatusBar">true</item>
+    <item name="android:windowLightNavigationBar">true</item>
+    <item name="android:statusBarColor">#F4F9FD</item>
+    <item name="android:navigationBarColor">#FFFFFF</item>
+    <item name="android:fontFamily">sans-serif</item>
+  </style>
+  <style name="NemesisStudioDark" parent="android:style/Theme.Material.NoActionBar">
+    <item name="android:colorAccent">#4FC3F7</item>
+    <item name="android:colorControlActivated">#4FC3F7</item>
+    <item name="android:colorControlHighlight">#334FC3F7</item>
+    <item name="android:windowBackground">#0D1520</item>
+    <item name="android:windowLightStatusBar">false</item>
+    <item name="android:windowLightNavigationBar">false</item>
+    <item name="android:statusBarColor">#0D1520</item>
+    <item name="android:navigationBarColor">#101B29</item>
+    <item name="android:fontFamily">sans-serif</item>
+  </style>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "NEMESIS",
+  "description": "Application Android NEMESIS avec agent mobile Python embarqué (Chaquopy), espace Linux (proot) et passerelle NemApi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
