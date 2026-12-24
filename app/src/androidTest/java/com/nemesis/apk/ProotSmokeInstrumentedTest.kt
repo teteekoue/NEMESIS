@@ -48,7 +48,9 @@ class ProotSmokeInstrumentedTest {
             shmemFromApk.copyTo(File(libs, "libandroid-shmem.so"), overwrite=true)
             Os.symlink(File(libs, "libtalloc.so").absolutePath, File(libs, "libtalloc.so.2").absolutePath)
 
-            val abi = Build.SUPPORTED_ABIS.first()
+            // Process ABI, not SUPPORTED_ABIS.first(): on an x86_64 host (emulator,
+            // Chromebook) a 32-bit x86 process must still fetch the x86 rootfs.
+            val abi = AgentRuntimeBootstrap.processAbi()
             val spec = rootfsSpec(abi)
             val archive = File(scratch, "alpine-minirootfs-$ALPINE_VERSION-${spec.arch}.tar.gz")
             val rootfsUrl = "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/${spec.arch}/alpine-minirootfs-$ALPINE_VERSION-${spec.arch}.tar.gz"
@@ -120,8 +122,9 @@ class ProotSmokeInstrumentedTest {
             assertTrue("Managed Alpine rootfs install failed: $managed", managed.optBoolean("success"))
             val selected = JSONObject(mobileAgent.callAttr("environment_set", "alpine").toString())
             assertTrue("Could not activate Alpine: $selected", selected.optBoolean("success"))
-            val routed = JSONObject(mobileAgent.callAttr("_execute_bash",
-                "printf 'NEMESIS_PROOT_TOOL_OK '; cat /etc/alpine-release", 30, null).toString())
+            val routed = JSONObject(Python.getInstance().getModule("json")
+                .callAttr("dumps", mobileAgent.callAttr("_execute_bash",
+                    "printf 'NEMESIS_PROOT_TOOL_OK '; cat /etc/alpine-release", 30, null)).toString())
             assertTrue("NEMESIS bash tool did not run under Alpine: $routed", routed.optBoolean("success"))
             assertEquals("proot", routed.optString("executor"))
             assertEquals("alpine", routed.optString("distro"))

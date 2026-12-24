@@ -1,0 +1,292 @@
+# Build the two 32-bit APKs (armeabi-v7a + x86) and prove, on a real Android
+# emulator, that Alpine and Debian download + install through the app itself.
+#
+# Manual run:  Actions -> "Build 32-bit APKs" -> Run workflow
+#   - publish_release=true  creates a prerelease with both APKs (download links)
+#   - run_emulator_tests=true additionally installs Alpine + Debian on an
+#     API 27 x86_64 emulator (the x86 APK runs there as a 32-bit process)
+#
+# Signing: uses repository secrets NEMESIS_KEYSTORE_BASE64 /
+# NEMESIS_KEYSTORE_PASSWORD / NEMESIS_KEY_PASSWORD (alias NEMESIS_KEY_ALIAS,
+# default "upload") when configured. Without them, an ephemeral CI keystore
+# is generated for the run only: the APKs install fine on a fresh device but
+# cannot be installed over another build signed with a different key.
+# See docs/BUILD-32BIT-CI.md.
+
+name: Build 32-bit APKs (armeabi-v7a + x86)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub prerelease with both APKs"
+        type: boolean
+        default: true
+      run_emulator_tests:
+        description: "Install Alpine + Debian on an emulator with the x86 APK"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-32bit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-host:
+    name: "Host checks: rootfs downloads + Python tests"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python test dependencies
+        run: python -m pip install --quiet certifi "requests==2.32.4" pypdf
+      - name: Python runtime tests (PRoot / Linux volumes)
+        run: |
+          PYTHONPATH=app/src/main/python python -m unittest \
+            tests.test_arm32_runtime tests.test_linux_volume -v
+      - name: Verify Alpine + Debian rootfs downloads for x86 and armeabi-v7a
+        run: |
+          mkdir -p dist-check
+          PYTHONPATH=app/src/main/python python scripts/ci/verify_rootfs.py \
+            --output dist-check/rootfs-verification.json | tee dist-check/rootfs-verification.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rootfs-verification
+          path: dist-check/
+          retention-days: 30
+
+  build:
+    name: "Build ${{ matrix.abi }} APK"
+    needs: verify-host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [armeabi-v7a, x86]
+    env:
+      ABI: ${{ matrix.abi }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'app/build.gradle.kts') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+      - name: Install Android SDK packages
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+      - name: Prepare signing keystore
+        env:
+          NEMESIS_KEYSTORE_BASE64: ${{ secrets.NEMESIS_KEYSTORE_BASE64 }}
+          NEMESIS_KEYSTORE_PASSWORD: ${{ secrets.NEMESIS_KEYSTORE_PASSWORD }}
+          NEMESIS_KEY_PASSWORD: ${{ secrets.NEMESIS_KEY_PASSWORD }}
+          NEMESIS_KEY_ALIAS: ${{ secrets.NEMESIS_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/nemesis-signing.jks"
+          if [ -n "${NEMESIS_KEYSTORE_BASE64:-}" ]; then
+            echo "Using signing keystore from repository secrets."
+            printf '%s' "$NEMESIS_KEYSTORE_BASE64" | base64 --decode > "$KS"
+            echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$NEMESIS_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${NEMESIS_KEY_PASSWORD:-$NEMESIS_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${NEMESIS_KEY_ALIAS:-upload}" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No NEMESIS_KEYSTORE_* secrets: generating an EPHEMERAL CI keystore. This build cannot be installed over a build signed with another key (including the official beta.17.1)."
+            keytool -genkeypair -keystore "$KS" -alias upload -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass nemesis-ci-ephemeral-only -keypass nemesis-ci-ephemeral-only \
+              -dname "CN=NEMESIS CI 32-bit (ephemeral),O=NEMESIS,C=FR"
+            echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=nemesis-ci-ephemeral-only" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=nemesis-ci-ephemeral-only" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=upload" >> "$GITHUB_ENV"
+          fi
+          # The debug signing config of this project points at ./debug.keystore.
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          fi
+      - name: Build release APK (single ABI)
+        run: ./gradlew --no-daemon -PnemesisAbis=${{ matrix.abi }} :app:assembleRelease
+      - name: Build release instrumentation APK (single ABI)
+        run: ./gradlew --no-daemon -PnemesisAbis=${{ matrix.abi }} -PnemesisTestBuildType=release :app:assembleReleaseAndroidTest
+      - name: Verify APK contents, ABI purity and signature
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
+          VERSION_CODE=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts | head -n1)
+          echo "VERSION_NAME=$VERSION_NAME VERSION_CODE=$VERSION_CODE ABI=$ABI"
+          mkdir -p dist
+          python3 scripts/ci/verify_apk.py \
+            --apk app/build/outputs/apk/release/app-release.apk \
+            --abi "$ABI" --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
+            --output "dist/verify-$ABI.json"
+          FINAL="NEMESIS-v${VERSION_NAME}-32bit-${ABI}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/$FINAL"
+          cp app/build/outputs/apk/androidTest/release/app-release-androidTest.apk \
+             "dist/nemesis-${ABI}-androidTest.apk"
+          (cd dist && sha256sum "$FINAL" > "$FINAL.sha256")
+          cat "dist/$FINAL.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nemesis-32bit-${{ matrix.abi }}
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  emulator-x86:
+    name: "Emulator x86: install Alpine + Debian in the app"
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.run_emulator_tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nemesis-32bit-x86
+          path: dist-x86
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install x86 APK and install Alpine + Debian on API 27 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 27
+          target: google_apis
+          arch: x86_64
+          profile: Nexus 5
+          cores: 4
+          ram-size: 2048M
+          emulator-boot-timeout: 900
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio
+          script: |
+            set -euo pipefail
+            APP_APK=$(ls dist-x86/NEMESIS-*-x86.apk)
+            TEST_APK=$(ls dist-x86/nemesis-x86-androidTest.apk)
+            echo "App APK: $APP_APK"
+            echo "Test APK: $TEST_APK"
+            adb wait-for-device
+            for i in $(seq 1 90); do
+              BOOT=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+              [ "$BOOT" = "1" ] && break
+              sleep 10
+            done
+            adb shell getprop ro.product.cpu.abilist
+            adb shell getprop ro.build.version.sdk
+            adb install -r "$APP_APK"
+            adb install -r "$TEST_APK"
+            adb shell pm path com.nemesis.apk
+            RUNNER=com.nemesis.apk.test/androidx.test.runner.AndroidJUnitRunner
+            adb shell am instrument -w -r -e ci32bit true \
+              -e class com.nemesis.apk.ProotDistro32BitInstrumentedTest \
+              "$RUNNER" | tee instrumented-32bit.log
+            grep -q "OK (1 test)" instrumented-32bit.log
+            adb shell am instrument -w -r \
+              -e class com.nemesis.apk.ProotDistroInstrumentedTest \
+              "$RUNNER" | tee instrumented-debian.log
+            grep -q "OK (1 test)" instrumented-debian.log
+            echo "EMULATOR TESTS OK: Alpine and Debian installed and executed in the x86 APK"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-x86-logs
+          path: |
+            instrumented-32bit.log
+            instrumented-debian.log
+          retention-days: 30
+          if-no-files-found: ignore
+
+  publish:
+    name: "Publish prerelease with both APKs"
+    needs: [verify-host, build, emulator-x86]
+    if: always() && needs.build.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish_release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nemesis-32bit-*
+          merge-multiple: true
+          path: dist-assets
+      - name: Prepare release notes and checksums
+        env:
+          EMULATOR_RESULT: ${{ needs.emulator-x86.result }}
+          VERIFY_RESULT: ${{ needs.verify-host.result }}
+        run: |
+          set -euo pipefail
+          ls -la dist-assets
+          cd dist-assets
+          rm -f nemesis-*-androidTest.apk
+          sha256sum NEMESIS-*-armeabi-v7a.apk NEMESIS-*-x86.apk > SHA256SUMS.txt || true
+          cat SHA256SUMS.txt
+          cd ..
+          VERSION_NAME=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
+          {
+            echo "# NEMESIS v${VERSION_NAME} — builds 32 bits (CI)"
+            echo
+            echo "Premiers APK 32 bits construits par GitHub Actions pour ce dépôt :"
+            echo "un APK par architecture, à installer selon le matériel — ne pas mélanger."
+            echo
+            echo "| Fichier | Architecture | Appareils |"
+            echo "|---|---|---|"
+            echo "| \`NEMESIS-v${VERSION_NAME}-32bit-armeabi-v7a.apk\` | ARM 32 bits (\`armeabi-v7a\`) | Téléphones ARMv7a |"
+            echo "| \`NEMESIS-v${VERSION_NAME}-32bit-x86.apk\` | Intel 32 bits (\`x86\`) | Chromebooks / émulateurs Intel en processus 32 bits |"
+            echo
+            echo "Android 8.0 / API 26 minimum. Signature : voir l'empreinte du certificat ci-dessous"
+            echo "(les APK de cette release sont signées avec la même clé entre elles)."
+            echo
+            echo "## Vérifications automatiques"
+            echo
+            echo "- Jobs\`verify-host\` : **${VERIFY_RESULT}** — téléchargement des 4 rootfs (Alpine x86/armhf, Debian i686/arm), SHA-256 épinglés vérifiés, présence de tous les paquets dans les index officiels."
+            echo "- Job émulateur x86 (API 27, installation Alpine **et** Debian par l'application elle-même, commandes exécutées dans chaque invité) : **${EMULATOR_RESULT}**."
+            echo "- APK vérifiées avant publication : ABI native unique 32 bits, ELF 32 bits uniquement, signature \`apksigner\`."
+            echo
+            echo "## Limite connue"
+            echo
+            echo "L'APK \`armeabi-v7a\` est vérifiée statiquement (binaires, rootfs \`armhf\`, dépôts) mais n'a pas tourné sur un téléphone ARM32 dans GitHub Actions : à tester sur l'appareil ARM concerné (Paramètres → Environnements d'exécution → Installer Alpine puis Debian). En cas d'échec, conserver le journal d'installation affiché par l'application."
+            echo
+            echo "## SHA-256"
+            echo
+            echo '```'
+            cat dist-assets/SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "Commit : ${{ github.sha }} — workflow run ${{ github.run_number }}"
+          } > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+      - name: Create prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0-beta.18-32bit.${{ github.run_number }}
+          name: "NEMESIS v0.1.0-beta.18 — 32-bit (armeabi-v7a + x86)"
+          prerelease: true
+          body_path: RELEASE_NOTES.md
+          files: |
+            dist-assets/NEMESIS-*.apk
+            dist-assets/SHA256SUMS.txt

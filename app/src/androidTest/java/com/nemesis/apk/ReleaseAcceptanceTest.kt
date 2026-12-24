@@ -174,7 +174,7 @@ class ReleaseAcceptanceTest {
         m.callAttr("configure", c.filesDir.absolutePath, -1, "", "", c.applicationInfo.nativeLibraryDir, abi, "")
         val lib = File(c.applicationInfo.nativeLibraryDir, "libproot.so")
         assertEquals(abi, rt.callAttr("_native_abi", lib.path).toString())
-        assertEquals(22,c.packageManager.getPackageInfo(c.packageName,0).versionCode)
+        assertEquals(23,c.packageManager.getPackageInfo(c.packageName,0).versionCode)
         val migration=args.getString("expectMigration")=="true"; val g=File(rt.callAttr("_target_path","alpine").toString())
         val pref=c.getSharedPreferences("n171-recipe",Context.MODE_PRIVATE);val previous=pref.getString("sid",null)
         fun sameVolumeAndSession(){

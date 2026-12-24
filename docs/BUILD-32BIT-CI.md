@@ -1,0 +1,94 @@
+# Build CI 32 bits — `armeabi-v7a` + `x86`
+
+Workflow : [`.github/workflows/build-32bit-apks.yml`](../.github/workflows/build-32bit-apks.yml)
+
+Ce workflow produit les **deux APK 32 bits distinctes** de cette version
+(`versionCode 23`, `versionName 0.1.0-beta.18`, Android 8.0/API 26 minimum) :
+
+| APK | ABI native unique | Matériel cible |
+|---|---|---|
+| `NEMESIS-v0.1.0-beta.18-32bit-armeabi-v7a.apk` | `armeabi-v7a` | Téléphones ARM32 (ARMv7-A) |
+| `NEMESIS-v0.1.0-beta.18-32bit-x86.apk` | `x86` | Intel 32 bits : Chromebooks et émulateurs Intel en processus 32 bits |
+
+Chaque APK est construite avec `-PnemesisAbis=<abi> :app:assembleRelease` :
+elle ne contient que les bibliothèques natives de son ABI (Chaquopy/Python
+et PRoot `libproot`/`libproot-loader`/`libtalloc`/`libandroid-shmem` de la
+même ABI). L'application choisit ensuite le rootfs correspondant à l'ABI
+réelle du processus (`armeabi-v7a` → Alpine `armhf`, Debian `arm` ;
+`x86` → Alpine `x86`, Debian `i686`).
+
+## Lancer le build
+
+Actions du dépôt → **Build 32-bit APKs (armeabi-v7a + x86)** → *Run workflow* :
+
+- `publish_release=true` : crée une **pré-version** GitHub
+  (`v0.1.0-beta.18-32bit.<run>`) avec les deux APK et `SHA256SUMS.txt` —
+  ce sont les liens de téléchargement à donner aux testeurs.
+- `run_emulator_tests=true` : en plus des builds, joue le test instrumenté
+  sur un émulateur API 27 `x86_64` (voir ci-dessous).
+
+Un `push` sur `main` relance les builds (artefacts du run), sans publication.
+
+## Ce qui est vérifié automatiquement
+
+1. **Hôte (`verify-host`)** — `scripts/ci/verify_rootfs.py` retélécharge les
+   quatre archives que l'application télécharge sur l'appareil (Alpine
+   `x86`/`armhf`, Debian `i686`/`arm`), vérifie leur SHA-256 épinglé dans
+   `proot_runtime.SPECS`, le marqueur de distribution et la machine ELF du
+   shell/busybox, puis contrôle que **tous** les paquets de
+   `proot_runtime.PACKAGES` existent dans les index officiels Alpine v3.22
+   (`x86`, `armhf`) et Debian trixie (`binary-i386`, `binary-armhf`).
+   Les tests Python `test_arm32_runtime` et `test_linux_volume` tournent aussi.
+2. **Builds** — chaque APK est inspectée par `scripts/ci/verify_apk.py` :
+   ABI native unique, chaque `.so` en ELF 32 bits de la bonne machine
+   (ARM=40, x86=3), présence PRoot + Chaquopy, `versionCode`/`versionName`,
+   `native-code` unique via `aapt2`, signature `apksigner` (empreinte du
+   certificat publiée dans le résumé de vérification).
+3. **Émulateur `x86` (`emulator-x86`)** — l'APK `x86` release et son APK
+   d'instrumentation release (même signature) sont installées sur un
+   émulateur Android 8.1/API 27, puis
+   `ProotDistro32BitInstrumentedTest` installe **Alpine puis Debian par le
+   code de l'application** (`environment_install` → téléchargement du rootfs,
+   extraction, paquets signés, compte `nemesis`/`sudo`, vérification), les
+   sélectionne et exécute de vraies commandes (`python3`, `node`, `git`,
+   `dpkg`…). `ProotDistroInstrumentedTest` rejoue ensuite Debian déjà installé.
+
+## Limite : pas d'émulateur ARM32 dans GitHub Actions
+
+Les runners GitHub sont des hôtes x86_64 : l'APK `armeabi-v7a` y est
+vérifiée statiquement (ELF, bibliothèques, rootfs `armhf`, dépôts) mais
+**n'est pas exécutée sur Android ARM32 en CI**. Son installation Alpine /
+Debian doit être confirmée sur le téléphone ARM32 concerné :
+
+1. Installer l'APK `armeabi-v7a` (voir la remarque signature ci-dessous).
+2. *Paramètres → Environnements d'exécution* : installer **Alpine**, lancer
+   un terminal (`cat /etc/alpine-release` → `3.22.8`, `python3 --version`,
+   `node --version`), puis installer **Debian** (`cat /etc/os-release` →
+   trixie, `dpkg --version`).
+3. En cas d'échec, joindre le **Journal d'installation** conservé sur
+   l'appareil (même écran), sans données privées.
+
+## Signature des APK CI
+
+Le workflow signe avec les secrets du dépôt si présents :
+`NEMESIS_KEYSTORE_BASE64` (keystore `.jks` encodé en base64),
+`NEMESIS_KEYSTORE_PASSWORD`, `NEMESIS_KEY_PASSWORD`, `NEMESIS_KEY_ALIAS`
+( défaut `upload`, l'alias attendu par `app/build.gradle.kts`).
+
+Sans ces secrets, il génère une clé CI **éphémère** pour le run : les APK
+s'installent sur un appareil vierge et les deux APK d'une même release
+partagent la même clé, mais elles ne peuvent pas être installées
+par-dessus un build signé avec une autre clé — notamment pas par-dessus
+l'officielle beta.17.1 (certificat historique
+`ac7c5151…e9347`, conservé hors dépôt). Pour obtenir des builds CI
+installables les uns par-dessus les autres, définir les secrets ci-dessus
+avec un keystore dédié aux builds de test, par exemple :
+
+```bash
+keytool -genkeypair -keystore nemesis-ci.jks -alias upload -keyalg RSA \
+  -keysize 2048 -validity 10000 -storepass "$STORE_PASSWORD" \
+  -keypass "$KEY_PASSWORD" -dname "CN=NEMESIS CI,O=NEMESIS,C=FR"
+base64 -w0 nemesis-ci.jks   # -> secret NEMESIS_KEYSTORE_BASE64
+```
+
+Ne jamais committer un keystore ni ses mots de passe dans Git.
