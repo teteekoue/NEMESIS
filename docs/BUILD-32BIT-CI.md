@@ -27,7 +27,12 @@ Actions du dépôt → **Build 32-bit APKs (armeabi-v7a + x86)** → *Run workfl
 - `run_emulator_tests=true` : en plus des builds, joue le test instrumenté
   sur un émulateur API 27 `x86_64` (voir ci-dessous).
 
-Un `push` sur `main` relance les builds (artefacts du run), sans publication.
+Un `push` sur `main` relance les builds (artefacts du run), sans publication
+ni émulateur. Un `push` sur une branche de session `arena/*` lance en plus
+l'émulateur et publie la pré-version : `workflow_dispatch` n'est disponible
+que pour un workflow déjà sur la branche par défaut, donc tant que cette
+branche de session n'est pas mergée dans `main`, le `push` est le chemin de
+déclenchement complet.
 
 ## Ce qui est vérifié automatiquement
 

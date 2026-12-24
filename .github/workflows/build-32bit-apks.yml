@@ -27,7 +27,10 @@ on:
         type: boolean
         default: true
   push:
-    branches: [main]
+    # main: builds only (artifacts). Session branches (arena/*): full run +
+    # prerelease, because workflow_dispatch is only available for workflows
+    # already on the default branch.
+    branches: [main, "arena/**"]
     paths-ignore: ["**.md"]
 
 permissions:
@@ -157,7 +160,7 @@ jobs:
   emulator-x86:
     name: "Emulator x86: install Alpine + Debian in the app"
     needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.run_emulator_tests
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_emulator_tests) || (github.event_name == 'push' && startsWith(github.ref_name, 'arena/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -222,7 +225,7 @@ jobs:
   publish:
     name: "Publish prerelease with both APKs"
     needs: [verify-host, build, emulator-x86]
-    if: always() && needs.build.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish_release
+    if: always() && needs.build.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.publish_release) || (github.event_name == 'push' && startsWith(github.ref_name, 'arena/')))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
