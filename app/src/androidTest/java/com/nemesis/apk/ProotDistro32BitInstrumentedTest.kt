@@ -47,7 +47,7 @@ class ProotDistro32BitInstrumentedTest {
     }
 
     @Test fun installsAlpineAndDebian32Bit() {
-        val args = ins.arguments
+        val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("ci32bit") == "true" || args.getString("releaseSandbox") == "true")
         val context = ins.targetContext
         assertFalse("32-bit APK must run in a 32-bit process", android.os.Process.is64Bit())
