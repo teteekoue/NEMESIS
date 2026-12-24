@@ -97,7 +97,7 @@ jobs:
       - name: Install Android SDK packages
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.3.13750724 ndk;28.2.13676358 cmake;3.22.1"
       - name: Prepare signing keystore
         env:
           NEMESIS_KEYSTORE_BASE64: ${{ secrets.NEMESIS_KEYSTORE_BASE64 }}
@@ -130,9 +130,50 @@ jobs:
               -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
           fi
       - name: Build release APK (single ABI)
-        run: ./gradlew --no-daemon -PnemesisAbis=${{ matrix.abi }} :app:assembleRelease
+        run: |
+          set +e
+          ./gradlew --no-daemon --stacktrace -PnemesisAbis=${{ matrix.abi }} :app:assembleRelease > "gradle-release-${{ matrix.abi }}.log" 2>&1
+          code=$?
+          tail -n 80 "gradle-release-${{ matrix.abi }}.log"
+          if [ "$code" -ne 0 ]; then
+            {
+              echo "## Gradle failure (assembleRelease ${{ matrix.abi }}, exit $code)"
+              echo '```'
+              grep -E "FAILURE:|What went wrong|Could not|error:|Failed to|Execution failed" "gradle-release-${{ matrix.abi }}.log" | head -n 40
+              echo '```'
+              echo '```text'
+              tail -n 160 "gradle-release-${{ matrix.abi }}.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E "FAILURE:|What went wrong|Could not|error:|Failed to" "gradle-release-${{ matrix.abi }}.log" | head -n 3 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$code"
       - name: Build release instrumentation APK (single ABI)
-        run: ./gradlew --no-daemon -PnemesisAbis=${{ matrix.abi }} -PnemesisTestBuildType=release :app:assembleReleaseAndroidTest
+        run: |
+          set +e
+          ./gradlew --no-daemon --stacktrace -PnemesisAbis=${{ matrix.abi }} -PnemesisTestBuildType=release :app:assembleReleaseAndroidTest > "gradle-androidtest-${{ matrix.abi }}.log" 2>&1
+          code=$?
+          tail -n 80 "gradle-androidtest-${{ matrix.abi }}.log"
+          if [ "$code" -ne 0 ]; then
+            {
+              echo "## Gradle failure (assembleReleaseAndroidTest ${{ matrix.abi }}, exit $code)"
+              echo '```'
+              grep -E "FAILURE:|What went wrong|Could not|error:|Failed to|Execution failed" "gradle-androidtest-${{ matrix.abi }}.log" | head -n 40
+              echo '```'
+              echo '```text'
+              tail -n 160 "gradle-androidtest-${{ matrix.abi }}.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E "FAILURE:|What went wrong|Could not|error:|Failed to" "gradle-androidtest-${{ matrix.abi }}.log" | head -n 3 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$code"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gradle-logs-${{ matrix.abi }}
+          path: gradle-*.log
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Verify APK contents, ABI purity and signature
         run: |
           set -euo pipefail
