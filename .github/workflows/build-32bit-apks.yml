@@ -71,6 +71,8 @@ jobs:
   build:
     name: "Build ${{ matrix.abi }} APK"
     needs: verify-host
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -130,6 +132,8 @@ jobs:
               -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
           fi
       - name: Build release APK (single ABI)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
           ./gradlew --no-daemon --stacktrace -PnemesisAbis=${{ matrix.abi }} :app:assembleRelease > "gradle-release-${{ matrix.abi }}.log" 2>&1
@@ -145,10 +149,13 @@ jobs:
               tail -n 160 "gradle-release-${{ matrix.abi }}.log"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E "FAILURE:|What went wrong|Could not|error:|Failed to" "gradle-release-${{ matrix.abi }}.log" | head -n 3 | while IFS= read -r line; do echo "::error::$line"; done
+            awk '/\* What went wrong:/{flag=1; c=0} flag && c<30 {print; c++} /^Caused by:/{plus=1; pc=0} plus && pc<10 {print; pc++}' "gradle-release-${{ matrix.abi }}.log" | while IFS= read -r line; do echo "::error::$line"; done
+            python3 scripts/ci/post_commit_comment.py "Gradle failure (assembleRelease ${{ matrix.abi }}), tail of log" "gradle-release-${{ matrix.abi }}.log" || true
           fi
           exit "$code"
       - name: Build release instrumentation APK (single ABI)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
           ./gradlew --no-daemon --stacktrace -PnemesisAbis=${{ matrix.abi }} -PnemesisTestBuildType=release :app:assembleReleaseAndroidTest > "gradle-androidtest-${{ matrix.abi }}.log" 2>&1
@@ -164,7 +171,8 @@ jobs:
               tail -n 160 "gradle-androidtest-${{ matrix.abi }}.log"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E "FAILURE:|What went wrong|Could not|error:|Failed to" "gradle-androidtest-${{ matrix.abi }}.log" | head -n 3 | while IFS= read -r line; do echo "::error::$line"; done
+            awk '/\* What went wrong:/{flag=1; c=0} flag && c<30 {print; c++} /^Caused by:/{plus=1; pc=0} plus && pc<10 {print; pc++}' "gradle-androidtest-${{ matrix.abi }}.log" | while IFS= read -r line; do echo "::error::$line"; done
+            python3 scripts/ci/post_commit_comment.py "Gradle failure (assembleReleaseAndroidTest ${{ matrix.abi }}), tail of log" "gradle-androidtest-${{ matrix.abi }}.log" || true
           fi
           exit "$code"
       - uses: actions/upload-artifact@v4
