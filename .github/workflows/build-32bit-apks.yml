@@ -305,18 +305,20 @@ jobs:
             adb shell pm path com.nemesis.apk
             RUNNER=com.nemesis.apk.test/androidx.test.runner.AndroidJUnitRunner
             CODE=0
-            timeout 2400 adb shell am instrument -w -r -e ci32bit true -e class 'com.nemesis.apk.ProotDistro32BitInstrumentedTest#alpineInstalls32Bit' "$RUNNER" | tee instrumented-alpine.log
+            timeout -k 30 2400 adb shell am instrument -w -r -e ci32bit true -e class 'com.nemesis.apk.ProotDistro32BitInstrumentedTest#alpineInstalls32Bit' "$RUNNER" | tee instrumented-alpine.log
             A=${PIPESTATUS[0]}
             echo "alpine instrument exit=$A"
             python3 scripts/ci/post_commit_comment.py "Emulator: Alpine instrumented run (exit $A)" instrumented-alpine.log || true
             grep -q "OK (1 test)" instrumented-alpine.log || CODE=1
-            timeout 2700 adb shell am instrument -w -r -e ci32bit true -e class 'com.nemesis.apk.ProotDistro32BitInstrumentedTest#debianInstalls32Bit' "$RUNNER" | tee instrumented-debian32.log
+            adb shell am force-stop com.nemesis.apk || true
+            adb shell am force-stop com.nemesis.apk.test || true
+            timeout -k 30 2700 adb shell am instrument -w -r -e ci32bit true -e class 'com.nemesis.apk.ProotDistro32BitInstrumentedTest#debianInstalls32Bit' "$RUNNER" | tee instrumented-debian32.log
             D=${PIPESTATUS[0]}
             echo "debian instrument exit=$D"
             python3 scripts/ci/post_commit_comment.py "Emulator: Debian instrumented run (exit $D)" instrumented-debian32.log || true
             grep -q "OK (1 test)" instrumented-debian32.log || CODE=1
             if [ "$CODE" = "0" ]; then
-              timeout 900 adb shell am instrument -w -r -e class com.nemesis.apk.ProotDistroInstrumentedTest "$RUNNER" | tee instrumented-debian.log
+              timeout -k 30 900 adb shell am instrument -w -r -e class com.nemesis.apk.ProotDistroInstrumentedTest "$RUNNER" | tee instrumented-debian.log
               grep -q "OK (1 test)" instrumented-debian.log || CODE=1
             fi
             [ "$CODE" = "0" ] && echo "EMULATOR TESTS OK"
