@@ -272,6 +272,7 @@ jobs:
           ls -la /dev/kvm || true
           echo "== SDK =="
           echo "ANDROID_HOME=$ANDROID_HOME"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           which sdkmanager adb emulator avdmanager || true
           ls "$ANDROID_HOME/emulator" 2>/dev/null | head || true
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
@@ -325,6 +326,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           {
             echo "== emulator log files =="
             find "$HOME/.android" "${ANDROID_AVD_HOME:-/nonexistent}" "$RUNNER_TEMP" /tmp -name "*.log" 2>/dev/null | head -n 20
