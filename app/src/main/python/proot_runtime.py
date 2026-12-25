@@ -768,9 +768,16 @@ def _bootstrap_tools(distro, guest, progress=None):
         # à ce stade. Si un paquet manque (cache incomplet), on repasse en ligne.
         apt_opts = "-o APT::Sandbox::User=root -o Acquire::Retries=3"
         debian_packages = " ".join(PACKAGES["debian"])
-        command = ("(apt-get " + apt_opts + " install -y --no-download --no-install-recommends " + debian_packages +
+        # dpkg --configure -a bookends the install: a previous attempt killed
+        # mid-transaction (or simply interrupted by apt) leaves packages
+        # unpacked, and every later apt invocation then refuses to run with
+        # "E: dpkg was interrupted" — including the final apt-get clean.
+        # Recover explicitly before installing and finish configuration
+        # after installing, before the identity step and the clean.
+        command = ("(dpkg --configure -a || true) && "
+                   "(apt-get " + apt_opts + " install -y --no-download --no-install-recommends " + debian_packages +
                    " || apt-get " + apt_opts + " install -y --no-install-recommends " + debian_packages +
-                   ") && " + identity + " && apt-get " + apt_opts + " clean && rm -rf /var/lib/apt/lists/*")
+                   ") && dpkg --configure -a && " + identity + " && apt-get " + apt_opts + " clean && rm -rf /var/lib/apt/lists/*")
     else:
         raise ValueError("Distribution non prise en charge")
     # The app's current Mozilla CA set is newer than some architecture-specific

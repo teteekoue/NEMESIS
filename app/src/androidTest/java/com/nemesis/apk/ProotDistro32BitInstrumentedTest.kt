@@ -73,7 +73,7 @@ class ProotDistro32BitInstrumentedTest {
     /** Installs a distribution through the app, checks completion, selects it. */
     private fun installAndSelect(agent: PyObject, distro: String) {
         val install = JSONObject(agent.callAttr("environment_install", distro).toString())
-        assertTrue("$distro install failed: ${install.optString("error").takeLast(2000)}",
+        assertTrue("$distro install failed: ${install.optString("error").takeLast(6000)}",
                    install.optBoolean("installed") && install.optBoolean("toolchain_ready"))
         val progress = JSONObject(agent.callAttr("environment_install_progress", distro).toString())
         assertEquals("complete", progress.optString("phase"))
