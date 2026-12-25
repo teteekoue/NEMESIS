@@ -521,10 +521,18 @@ def _old_arm_kernel():
     return _ANDROID_ABI=='armeabi-v7a' and os.uname().release.split('.',1)[0]=='3'
 
 
-def _launch(libs, guest, work, binds, argv, variables=None):
+def _launch(libs, guest, work, binds, argv, variables=None, link2symlink=False):
     # Bionic needs the APK library path to start PRoot. musl, Python and Node must NOT
     # inherit that path or Chaquopy's PYTHON*/SSL*/TMPDIR. Use the guest env utility.
     prefix=[str(libs/'libproot.so'),'-0','-r',str(guest)]
+    if link2symlink:
+        # PRoot's link2symlink extension: hardlink creation fails with EACCES
+        # under PRoot on Android (observed for i686 dpkg: it makes its
+        # status-old backup with link(), which the guest ln also fails on,
+        # while touch/cp/mv/O_EXCL all work). Translating link() to
+        # symlink() lets dpkg/apt install packages. Debian only: Alpine's
+        # apk does not need it and must keep real hardlinks.
+        prefix+=['--link2symlink']
     guest_env={'HOME':'/root','PATH':_GUEST_PATH,'TMPDIR':'/tmp','LANG':'C.UTF-8','HOSTNAME':'nemesis','DEBIAN_FRONTEND':'noninteractive'}
     if _old_arm_kernel():
         # Use PRoot's auxv compatibility handling (including vDSO), without claiming
@@ -580,8 +588,8 @@ def _spawn_session(guest,tmp,distro,build,**kwargs):
 
 _ARM_CHECK="python3 -c 'import hashlib,sqlite3,struct,sys; assert struct.calcsize(\"P\")==4 and sum(i*i for i in range(5))==30; print(\"PY_OK\")' && node -e 'if(require(\"node:fs\").readFileSync(\"/etc/alpine-release\",\"utf8\").length<3 || [1,2,3].reduce((a,b)=>a+b)!==6)process.exit(2); console.log(\"JS_OK\")'"
 
-def _guest_args(guest, command, libs, extra_args=()):
-    return _launch(libs,guest,'/root',extra_args,['/bin/sh','-c',command])
+def _guest_args(guest, command, libs, extra_args=(), link2symlink=False):
+    return _launch(libs,guest,'/root',extra_args,['/bin/sh','-c',command],link2symlink=link2symlink)
 
 
 def _run_guest(guest, command, timeout=1800, label="guest", libs=None, tmp=None, extra_args=(),
@@ -590,7 +598,7 @@ def _run_guest(guest, command, timeout=1800, label="guest", libs=None, tmp=None,
     if libs is None or tmp is None:
         libs, tmp = _ensure_native_libs()
     env = _proot_env(libs, tmp)
-    args = _guest_args(guest, command, libs, extra_args)
+    args = _guest_args(guest, command, libs, extra_args, link2symlink=(distro=="debian"))
     try:
         completed = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    timeout=timeout, check=False)
@@ -824,7 +832,7 @@ def _bootstrap_tools(distro, guest, progress=None):
                         try: shutil.copyfile(_status, _status_old)
                         except OSError: pass
     if progress: progress("packages",76,"Installation des paquets et configuration de l’utilisateur nemesis…")
-    args = _guest_args(guest,command,libs)
+    args = _guest_args(guest,command,libs,link2symlink=(distro=='debian'))
     import contextlib
     transport=contextlib.nullcontext(None)
     if distro=='alpine' and _ANDROID_ABI in ('armeabi-v7a','x86'):
@@ -1058,7 +1066,7 @@ def execute(command, timeout_seconds=120, workspace="", distro="alpine"):
         (guest/'workspace').mkdir(exist_ok=True)
         shell=['/bin/sh','-c','if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi','nemesis-shell',str(command)]
         with _session_mounts(guest,tmp,distro) as binds:
-            args=_launch(libs,guest,'/workspace',binds+['-b',_skills_bind(guest),'-b',str(host_workspace)+':/workspace'],shell)
+            args=_launch(libs,guest,'/workspace',binds+['-b',_skills_bind(guest),'-b',str(host_workspace)+':/workspace'],shell,link2symlink=(distro=='debian'))
             completed=subprocess.run(args,env=_proot_env(libs,tmp),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                                      timeout=max(1,min(int(timeout_seconds),600)),check=False)
         output = completed.stdout.decode("utf-8", "replace")[:512 * 1024]
@@ -1144,7 +1152,7 @@ def terminal_start(distro, workspace="", columns=80, rows=24):
         host_workspace.mkdir(parents=True,exist_ok=True);(guest/'workspace').mkdir(exist_ok=True)
         def build(binds):
             return _launch(libs,guest,'/workspace',binds+['-b',_skills_bind(guest),'-b',str(host_workspace)+':/workspace'],
-                           ['/bin/sh','-i'],{'TERM':'xterm-256color','COLORTERM':'truecolor'})
+                           ['/bin/sh','-i'],{'TERM':'xterm-256color','COLORTERM':'truecolor'},link2symlink=(distro=='debian'))
         master,slave=pty.openpty()
         winsize=struct.pack("HHHH",max(2,int(rows)),max(2,int(columns)),0,0)
         fcntl.ioctl(slave,getattr(termios,"TIOCSWINSZ",0x5414),winsize)
@@ -1297,7 +1305,7 @@ def preview_start(session_id,workspace,path,command,port,distro):
         libs,base_tmp=_ensure_native_libs();tmp=base_tmp/('preview-'+distro);tmp.mkdir(exist_ok=True)
         preview_vars={'HOST':'127.0.0.1','HOSTNAME':'127.0.0.1','PORT':str(port),'VITE_HOST':'127.0.0.1','NEMESIS_PREVIEW_PORT':str(port)}
         def build(binds):
-            return _launch(libs,guest,guest_work,binds+['-b',_skills_bind(guest),'-b',str(root)+':/workspace'],['/bin/sh','-c',cmd],preview_vars)
+            return _launch(libs,guest,guest_work,binds+['-b',_skills_bind(guest),'-b',str(root)+':/workspace'],['/bin/sh','-c',cmd],preview_vars,link2symlink=(distro=='debian'))
         process=_spawn_session(guest,tmp,distro,build,env=_proot_env(libs,tmp),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)
         deadline=time.monotonic()+45
         ready=False
