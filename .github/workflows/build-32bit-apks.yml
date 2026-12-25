@@ -279,7 +279,7 @@ jobs:
           export ANDROID_AVD_HOME="$HOME/.android/avd"
           mkdir -p "$ANDROID_AVD_HOME"
           timeout -k 30 60 avdmanager delete avd -n ci29 </dev/null >/dev/null 2>&1 || true
-          printf 'no\nno\n' | timeout -k 30 300 avdmanager create avd -n ci29 -k "system-images;android-29;google_apis;x86_64" --force
+          yes '' | timeout -k 30 300 avdmanager create avd -n ci29 -k "system-images;android-29;google_apis;x86_64" --force
           echo "avdmanager exit=$?"
           timeout -k 10 60 emulator -list-avds || true
           ls -la "$ANDROID_AVD_HOME" || true
