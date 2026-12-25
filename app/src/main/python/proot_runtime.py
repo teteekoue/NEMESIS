@@ -129,12 +129,21 @@ def _target_path(distro):
     return Path(_FILES_DIR) / "nemesis-linux" / (spec["root"] + "-" + arch)
 
 
+def _marker_matches(parts, version):
+    # Marker format: "<version> <size>". Versions may contain spaces
+    # (Debian: "13 (Trixie)"), so the size is the LAST token (rsplit).
+    # Also accept markers corrupted by the pre-fix _mark_toolchain_ready
+    # (split()[0] truncated "13 (Trixie)" to "13") so existing installs
+    # become ready again without reinstalling.
+    return len(parts) == 2 and (parts[0] == version or version.startswith(parts[0] + " "))
+
+
 def _is_ready(path, version):
     marker = path / ".nemesis-rootfs-ready"
     shell = path / "bin/sh"
     try:
         parts = marker.read_text(encoding="utf-8").strip().rsplit(None, 1)
-        return len(parts) == 2 and parts[0] == version and (shell.is_file() or shell.is_symlink())
+        return _marker_matches(parts, version) and (shell.is_file() or shell.is_symlink())
     except OSError:
         return False
 
@@ -162,7 +171,7 @@ def _installed_size_cached(path, version):
     marker = path / ".nemesis-rootfs-ready"
     try:
         parts = marker.read_text(encoding="utf-8").strip().rsplit(None, 1)
-        if len(parts) == 2 and parts[0] == version:
+        if _marker_matches(parts, version):
             return max(0, int(parts[1]))
     except (OSError, ValueError):
         pass
@@ -182,7 +191,11 @@ def _mark_toolchain_ready(path):
     (Path(path) / ".nemesis-toolchain-v3").write_text("3\n", encoding="ascii")
     marker = Path(path) / ".nemesis-rootfs-ready"
     try:
-        version = marker.read_text(encoding="utf-8").strip().split()[0]
+        # Keep the FULL version (may contain spaces, e.g. "13 (Trixie)"):
+        # drop only the trailing size token. split()[0] truncated it to
+        # "13", after which _is_ready no longer recognized the rootfs.
+        raw_parts = marker.read_text(encoding="utf-8").strip().rsplit(None, 1)
+        version = raw_parts[0] if len(raw_parts) == 2 else raw_parts[0]
         marker.write_text("%s %d\n" % (version, _installed_size(path)), encoding="utf-8")
     except (OSError, IndexError): pass
 

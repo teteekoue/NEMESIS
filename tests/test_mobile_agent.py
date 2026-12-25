@@ -626,6 +626,32 @@ class MobileTests(unittest.TestCase):
             self.assertEqual(command.count('install -y'),2)
 
 
+    def test_debian_ready_marker_survives_toolchain_marking(self):
+        """Le marqueur '13 (Trixie) <taille>' ne doit pas être tronqué en '13'."""
+        import tempfile
+        import proot_runtime as runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "sh").write_bytes(b"x")
+            (root / ".nemesis-rootfs-ready").write_text("13 (Trixie) 123\n", encoding="utf-8")
+            runtime._mark_toolchain_ready(root)
+            self.assertTrue(runtime._is_ready(root, "13 (Trixie)"))
+            self.assertTrue((root / ".nemesis-rootfs-ready").read_text(encoding="utf-8").startswith("13 (Trixie) "))
+
+    def test_legacy_corrupted_debian_marker_still_ready(self):
+        """Un marqueur déjà tronqué ('13 <taille>') reste reconnu, sans réinstallation."""
+        import tempfile
+        import proot_runtime as runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "sh").write_bytes(b"x")
+            (root / ".nemesis-rootfs-ready").write_text("13 123\n", encoding="utf-8")
+            self.assertTrue(runtime._is_ready(root, "13 (Trixie)"))
+            self.assertEqual(runtime._installed_size_cached(root, "13 (Trixie)"), 123)
+            self.assertFalse(runtime._is_ready(root, "12 (Bookworm)"))
+
     def test_proot_offline_packages_are_downloaded_by_the_host(self):
         """Les .deb sont téléchargés par l'hôte et déposés dans le cache apt du guest."""
         import tempfile
