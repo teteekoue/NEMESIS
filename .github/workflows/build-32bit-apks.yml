@@ -275,8 +275,15 @@ jobs:
           timeout -k 60 900 sdkmanager "platform-tools" "emulator" "system-images;android-29;google_apis;x86_64"
           echo "sdkmanager exit=$?"
           echo "== create AVD =="
-          echo no | timeout -k 30 300 avdmanager create avd -n ci29 -k "system-images;android-29;google_apis;x86_64"
+          echo "ANDROID_HOME=$ANDROID_HOME ANDROID_SDK_HOME=${ANDROID_SDK_HOME:-} ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-} HOME=$HOME"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          timeout -k 30 60 avdmanager delete avd -n ci29 </dev/null >/dev/null 2>&1 || true
+          printf 'no\nno\n' | timeout -k 30 300 avdmanager create avd -n ci29 -k "system-images;android-29;google_apis;x86_64" --force
           echo "avdmanager exit=$?"
+          timeout -k 10 60 emulator -list-avds || true
+          ls -la "$ANDROID_AVD_HOME" || true
+          if [ ! -f "$ANDROID_AVD_HOME/ci29.ini" ]; then echo "ERROR: AVD ci29.ini not created"; ls -laR "$HOME/.android" 2>/dev/null | head -n 60; fi
           echo "== launch emulator =="
           nohup "$ANDROID_HOME/emulator/emulator" -avd ci29 -no-window -gpu off -no-audio -no-snapshot -no-boot-anim -accel on > emulator-run.log 2>&1 &
           EMU_PID=$!
@@ -336,6 +343,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
           {
             echo "== emulator log files =="
             find "$HOME/.android" "${ANDROID_AVD_HOME:-/nonexistent}" "$RUNNER_TEMP" /tmp -name "*.log" 2>/dev/null | head -n 20
@@ -349,6 +357,14 @@ jobs:
           for f in emulator-script.log emulator-precheck.log emulator-run.log emulator-full.log; do
             if [ -f "$f" ]; then { echo "--- $f (tail) ---"; tail -n 120 "$f"; } >> emulator-diag.log; fi
           done
+          {
+            echo "== AVD list =="
+            timeout -k 10 60 emulator -list-avds 2>&1 || true
+            echo "== AVD home listing =="
+            ls -laR "$HOME/.android" 2>/dev/null | head -n 80 || true
+            echo "== android env =="
+            env | grep -i -E "android|sdk" || true
+          } >> emulator-diag.log 2>&1 || true
           cat emulator-diag.log
           timeout -k 10 120 python3 scripts/ci/post_commit_comment.py "Emulator x86 job failure diagnostics" emulator-diag.log || true
       - uses: actions/upload-artifact@v4
