@@ -99,3 +99,32 @@ base64 -w0 nemesis-ci.jks   # -> secret NEMESIS_KEYSTORE_BASE64
 ```
 
 Ne jamais committer un keystore ni ses mots de passe dans Git.
+
+## Validation du 2026-12-25 (run 51704886726, commit fcbaeed)
+
+Job émulateur x86_64 API 29 (AVD pixel_4, 4096 Mo), APK **x86** 32-bit :
+**succès complet** — `OK (1 test)` pour `alpineInstalls32Bit` (Alpine
+3.22.8, 29 s) et `debianInstalls32Bit` (Debian 13 trixie, 187 s), plus le
+test Debian historique. Les assertions couvrent l'installation réelle via
+`proot_runtime` (téléchargement, vérification SHA-256/signatures,
+extraction, paquets, utilisateur `nemesis`, sudo) puis l'exécution
+(`id`, `node`, `git`, `dpkg`, Python 3 en `PTR=4`).
+
+Correctifs nécessaires, trouvés grâce aux commentaires de diagnostic du
+commit :
+
+- **Alpine x86** : miroir local signé (loopback) aussi sur x86, plus
+  3 tentatives pour l'étape paquets (un échec transitoire de
+  `main/APKINDEX` tuait toute l'installation, code 34 observé sur
+  appareil réel).
+- **Debian** : `dpkg --configure -a` encadrant l'installation ;
+  `--link2symlink` de PRoot pour Debian uniquement (la création de
+  hardlink échoue avec `EACCES` sous PRoot, ce qui empêchait dpkg de
+  créer son backup `status-old`) ; `chmod 0440` sur tous les fragments
+  `sudoers.d` avant `visudo -c` ; marqueur `.nemesis-rootfs-ready` :
+  la version `13 (Trixie)` ne doit plus être tronquée en `13`.
+
+Limites restantes : l'APK `armeabi-v7a` n'est pas exécutable sur les
+runners GitHub x86_64 — il est vérifié statiquement (pureté ABI, ELF,
+signature) et le rootfs armhf est contrôlé sur l'hôte CI, mais
+l'exécution ARM32 réelle reste à confirmer sur appareil physique.
