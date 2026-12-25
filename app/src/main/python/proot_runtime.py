@@ -243,8 +243,21 @@ def _activate_rootfs(staging, target):
         raise RuntimeError(
             "Le rootfs cible existe déjà ; il est conservé sans modification. "
             "Le staging reste disponible pour diagnostic ou reprise.")
-    # renameat2(RENAME_NOREPLACE) closes the check/rename race. Fail closed if
-    # the Android kernel/libc does not support the no-replace operation.
+    def _plain_rename():
+        # Fallback when renameat2(RENAME_NOREPLACE) is unavailable: old
+        # kernels (< 3.15) and Android seccomp policies answer ENOSYS
+        # ("Function not implemented", observed on a real x86 device after a
+        # fully successful install) or EINVAL/EOPNOTSUPP for the flag. The
+        # exists-check above plus the caller's install lock close the race
+        # NOREPLACE was guarding; re-check right before renaming and never
+        # touch an existing target.
+        if target.exists() or target.is_symlink():
+            raise RuntimeError(
+                "Le rootfs cible existe déjà ; il est conservé sans modification. "
+                "Le staging reste disponible pour diagnostic ou reprise.")
+        os.rename(staging, target)
+    # renameat2(RENAME_NOREPLACE) closes the check/rename race when the
+    # kernel/libc supports it; otherwise fall back to the guarded rename.
     libc=ctypes.CDLL(None,use_errno=True);args=(-100,os.fsencode(str(staging)),-100,os.fsencode(str(target)),1)
     types=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
     if hasattr(libc,'renameat2'):
@@ -253,12 +266,15 @@ def _activate_rootfs(staging, target):
         # Old Android bionic does not export the wrapper even when its kernel implements it.
         # /proc/self/exe identifies the calling process ABI (not uname on a 64-bit kernel).
         nr={'armeabi-v7a':382,'arm64-v8a':276,'x86':353,'x86_64':316}.get(_native_abi('/proc/self/exe'))
-        if nr is None or not hasattr(libc,'syscall'):raise RuntimeError('Activation atomique indisponible ; staging conservé.')
+        if nr is None or not hasattr(libc,'syscall'):
+            _plain_rename();return
         call=libc.syscall;call.argtypes=[ctypes.c_long]+types;call.restype=ctypes.c_long;result=call(nr,*args)
     if result != 0:
         error = ctypes.get_errno()
         if error == errno.EEXIST:
             raise RuntimeError("Le rootfs cible est apparu pendant l’activation ; il est conservé.")
+        if error in (errno.ENOSYS, errno.EINVAL, getattr(errno, 'EOPNOTSUPP', 95)):
+            _plain_rename();return
         raise OSError(error, os.strerror(error), str(target))
 
 

@@ -778,6 +778,27 @@ class MobileTests(unittest.TestCase):
             self.assertFalse(completed.exists())
             self.assertEqual((active/'etc/os-release').read_text(),'ready rootfs')
 
+    def test_proot_activation_falls_back_when_renameat2_unimplemented(self):
+        """ENOSYS/EINVAL de renameat2 (vieux noyau/seccomp) => rename gardé.
+
+        Observé sur un appareil x86 réel : l'installation complète réussissait
+        puis l'activation échouait avec "[Errno 38] Function not implemented".
+        """
+        import errno as errno_mod, tempfile
+        import proot_runtime as runtime
+        class FakeLibc:
+            def __init__(self): self.renameat2=lambda *args: -1
+        for err in (errno_mod.ENOSYS, errno_mod.EINVAL):
+            with self.subTest(errno=err), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp); staging=root/'rootfs.installing'; target=root/'rootfs'
+                (staging/'etc').mkdir(parents=True)
+                (staging/'etc/os-release').write_text('staged data')
+                with patch.object(runtime.ctypes,'CDLL',return_value=FakeLibc()), \
+                     patch.object(runtime.ctypes,'get_errno',return_value=err):
+                    runtime._activate_rootfs(staging,target)
+                self.assertFalse(staging.exists())
+                self.assertEqual((target/'etc/os-release').read_text(),'staged data')
+
     def test_proot_cached_deb_requires_matching_digest_and_size(self):
         import hashlib, tempfile
         import proot_runtime as runtime
