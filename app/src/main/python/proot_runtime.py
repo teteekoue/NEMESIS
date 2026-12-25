@@ -764,7 +764,7 @@ def _bootstrap_tools(distro, guest, progress=None):
               "printf 'nemesis ALL=(ALL:ALL) ALL\\n' > /etc/sudoers.d/90-nemesis && chmod 0440 /etc/sudoers.d/90-nemesis && "
               "printf 'nemesis\\n' > /etc/hostname && "
               "(grep -Fq nemesis /etc/hosts || printf '127.0.0.1 localhost nemesis\\n' >> /etc/hosts) && "
-              "(grep -Fq '@includedir /etc/sudoers.d' /etc/sudoers || printf '\\n@includedir /etc/sudoers.d\\n' >> /etc/sudoers) && chmod 0440 /etc/sudoers && "
+              "(grep -Fq '@includedir /etc/sudoers.d' /etc/sudoers || printf '\\n@includedir /etc/sudoers.d\\n' >> /etc/sudoers) && chmod 0440 /etc/sudoers /etc/sudoers.d/* && "
               "visudo -c >/dev/null")
     if distro == "alpine":
         # Use Android's verified TLS for ARM32 downloads; apk itself still checks the signed index/packages.
@@ -782,26 +782,7 @@ def _bootstrap_tools(distro, guest, progress=None):
         # "E: dpkg was interrupted" — including the final apt-get clean.
         # Recover explicitly before installing and finish configuration
         # after installing, before the identity step and the clean.
-        # Diagnostic (temporary): dpkg fails with "error creating new backup
-        # file '/var/lib/dpkg/status-old': Permission denied" on the CI
-        # emulator. Probe write/cp/rename on /var/lib/dpkg at the very start
-        # of the command so the evidence lands in the install log head.
-        diag = ("echo NEMESIS-DIAG-BEGIN; id; "
-                "ls -ld /var /var/lib /var/lib/dpkg 2>&1; "
-                "ls -l /var/lib/dpkg/status /var/lib/dpkg/status-old 2>&1; "
-                "touch /var/lib/dpkg/.nemesis-write-test && echo DIAG-WRITE-OK || echo DIAG-WRITE-FAIL; "
-                "rm -f /var/lib/dpkg/.nemesis-write-test; "
-                "cp /var/lib/dpkg/status /var/lib/dpkg/status-old.diag 2>&1 && echo DIAG-CP-OK || echo DIAG-CP-FAIL; "
-                "rm -f /var/lib/dpkg/status-old.diag; "
-                "touch /var/lib/dpkg/.nemesis-rename-test && mv /var/lib/dpkg/.nemesis-rename-test /var/lib/dpkg/.nemesis-rename-test2 2>&1 && echo DIAG-RENAME-OK || echo DIAG-RENAME-FAIL; "
-                "rm -f /var/lib/dpkg/.nemesis-rename-test /var/lib/dpkg/.nemesis-rename-test2; "
-                "ln /var/lib/dpkg/status /var/lib/dpkg/status-old.lntest 2>&1 && echo DIAG-LINK-OK || echo DIAG-LINK-FAIL; "
-                "rm -f /var/lib/dpkg/status-old.lntest; "
-                "(set -o noclobber; echo x > /var/lib/dpkg/.nemesis-excl-test) 2>/dev/null && echo DIAG-EXCL-OK || echo DIAG-EXCL-FAIL; "
-                "rm -f /var/lib/dpkg/.nemesis-excl-test; "
-                "grep -c '^Status: install ok unpacked' /var/lib/dpkg/status 2>/dev/null || true; "
-                "echo NEMESIS-DIAG-END; ")
-        command = (diag + "(dpkg --configure -a || true) && "
+        command = ("(dpkg --configure -a || true) && "
                    "(apt-get " + apt_opts + " install -y --no-download --no-install-recommends " + debian_packages +
                    " || apt-get " + apt_opts + " install -y --no-install-recommends " + debian_packages +
                    ") && dpkg --configure -a && " + identity + " && apt-get " + apt_opts + " clean && rm -rf /var/lib/apt/lists/*")
