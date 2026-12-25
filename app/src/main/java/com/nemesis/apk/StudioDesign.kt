@@ -29,7 +29,6 @@ internal object StudioDesign {
     private const val PREFS = "nemesis_ui_prefs"
     private const val KEY_DARK = "dark_mode"
     private const val KEY_SERIF_RESPONSES = "serif_responses"
-    private const val KEY_DEMO_SEEDED = "ui_demo_seeded_v1"
     private const val KEY_USER_NAME = "profile_name"
     private const val KEY_USER_ROLE = "profile_role"
     private const val KEY_USER_BIO = "profile_bio"
@@ -162,14 +161,6 @@ internal object StudioDesign {
         val extra = extraInstructions.trim()
         if (extra.isNotBlank()) parts.add(extra)
         return parts.joinToString("\n").take(3900)
-    }
-
-    fun isDemoSeeded(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_DEMO_SEEDED, false)
-
-    fun markDemoSeeded(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_DEMO_SEEDED, true).apply()
     }
 
     fun applySystemBars(activity: Activity, statusColor: Int = paper, navColor: Int = surface) {
@@ -520,6 +511,45 @@ internal class StudioGlyph(context: Context, private val symbol: String, private
                 path(12f, 4f, 20f, 8.5f, 12f, 13f, 4f, 8.5f, 12f, 4f)
                 path(4f, 12.5f, 12f, 17f, 20f, 12.5f)
                 path(4f, 16.5f, 12f, 21f, 20f, 16.5f)
+            }
+            "mic" -> {
+                rect(9f, 3.5f, 6f, 11f, 3f)
+                path(5.5f, 11.5f, 5.5f, 13f, 7.5f, 16f, 12f, 17.5f, 16.5f, 16f, 18.5f, 13f, 18.5f, 11.5f)
+                path(12f, 17.5f, 12f, 21f)
+                path(9f, 21f, 15f, 21f)
+            }
+            "volume" -> {
+                path(4f, 9.5f, 8f, 9.5f, 12.5f, 5.5f, 12.5f, 18.5f, 8f, 14.5f, 4f, 14.5f, 4f, 9.5f)
+                path(15.8f, 9.2f, 17.2f, 12f, 15.8f, 14.8f)
+                path(18.5f, 6.8f, 20.6f, 12f, 18.5f, 17.2f)
+            }
+            "share" -> {
+                c.drawCircle(18f, 6f, 2.5f, p)
+                c.drawCircle(6f, 12f, 2.5f, p)
+                c.drawCircle(18f, 18f, 2.5f, p)
+                path(8.2f, 10.9f, 15.8f, 7.1f)
+                path(8.2f, 13.1f, 15.8f, 16.9f)
+            }
+            "eye" -> {
+                path(2.5f, 12f, 6.5f, 6.8f, 12f, 5.5f, 17.5f, 6.8f, 21.5f, 12f, 17.5f, 17.2f, 12f, 18.5f, 6.5f, 17.2f, 2.5f, 12f)
+                c.drawCircle(12f, 12f, 3f, p)
+            }
+            "monitor" -> {
+                rect(3f, 4.5f, 18f, 12f, 2f)
+                path(9f, 16.5f, 8f, 20f, 16f, 20f, 15f, 16.5f)
+            }
+            "phone" -> {
+                rect(7f, 3f, 10f, 18f, 2.2f)
+                path(11f, 18f, 13f, 18f)
+            }
+            "external" -> {
+                path(14f, 4.5f, 19.5f, 4.5f, 19.5f, 10f)
+                path(11f, 13f, 19.5f, 4.5f)
+                path(10f, 6f, 5f, 6f, 5f, 19f, 18f, 19f, 18f, 14f)
+            }
+            "play" -> {
+                p.style = Paint.Style.FILL
+                path(7.5f, 5.5f, 19f, 12f, 7.5f, 18.5f, 7.5f, 5.5f)
             }
             else -> {
                 c.drawCircle(12f, 12f, 8f, p)

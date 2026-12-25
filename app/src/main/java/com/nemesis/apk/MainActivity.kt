@@ -93,6 +93,14 @@ class MainActivity : Activity() {
     private var transcriptKey:String?=null
     private var restoredPosition:TranscriptScroll.Position?=null
     private val historyVisible = mutableMapOf<String,Int>()
+    private var voice: VoiceController? = null
+    private var activeVoiceInput: EditText? = null
+    private var voiceBaseText: String = ""
+    private var refreshMicUi: ((Boolean) -> Unit)? = null
+    private val speakRefreshers = mutableMapOf<Long, (Long?) -> Unit>()
+    private var pendingExportFile: Pair<File, ConversationExporter.Format>? = null
+    private val reqMic = 309
+    private val reqExportDoc = 310
     private val py get() = Python.getInstance().getModule("mobile_agent")
     private fun dp(v: Int) = (v * resources.displayMetrics.density + .5f).toInt()
     private fun isWideLayout() = resources.configuration.screenWidthDp >= 840
@@ -156,14 +164,152 @@ class MainActivity : Activity() {
         navigate()
     }
 
-    private fun openDemoConversation(force: Boolean = false): String? {
-        if (!pythonReady) return null
-        return try {
-            val res = JSONObject(py.callAttr("seed_ui_demo", force).toString())
-            res.optString("id").takeIf { res.optBoolean("ok") && it.isNotBlank() }
-        } catch (_: Throwable) {
-            null
+    private fun voiceEngine(): VoiceController {
+        voice?.let { return it }
+        return VoiceController(
+            this,
+            onListeningChanged = { listening -> runOnUiThread { refreshMicUi?.invoke(listening) } },
+            onTranscript = { spoken, isFinal ->
+                runOnUiThread {
+                    val target = activeVoiceInput ?: return@runOnUiThread
+                    val combined = if (voiceBaseText.isBlank()) spoken else "${voiceBaseText.trimEnd()} $spoken"
+                    target.setText(combined)
+                    target.setSelection(target.text.length)
+                    if (isFinal) voiceBaseText = combined
+                }
+            },
+            onError = { msg -> runOnUiThread { if (!isFinishing && !isDestroyed) toast(msg) } },
+            onSpeakingChanged = { msgId ->
+                runOnUiThread {
+                    speakRefreshers.values.forEach { it(msgId) }
+                }
+            }
+        ).also { voice = it }
+    }
+
+    private fun startMicWithPermission(target: EditText) {
+        activeVoiceInput = target
+        val ve = voiceEngine()
+        if (ve.isListening) {
+            ve.stopDictation()
+            return
         }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), reqMic)
+            return
+        }
+        voiceBaseText = target.text.toString()
+        ve.startDictation()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == reqMic) {
+            if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                activeVoiceInput?.let {
+                    voiceBaseText = it.text.toString()
+                    voiceEngine().startDictation()
+                }
+            } else {
+                toast("Autorisation microphone refusée.")
+            }
+        }
+    }
+
+    private fun showExportSheet(sid: String) {
+        if (!pythonReady) return
+        sheet("Exporter & partager", "Choisissez le format d’export de cette discussion.") { body, dialog ->
+            fun doExport(fmt: ConversationExporter.Format, share: Boolean) {
+                dialog.dismiss()
+                toast("Préparation de l’export ${fmt.label}…")
+                Thread {
+                    try {
+                        val payload = JSONObject(py.callAttr("export_session", sid).toString())
+                        if (!payload.optBoolean("ok")) {
+                            runOnUiThread { toast(payload.optString("error", "Export impossible.")) }
+                            return@Thread
+                        }
+                        val file = ConversationExporter.writeExport(this@MainActivity, payload, fmt)
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (share) {
+                                val intent = ConversationExporter.shareIntent(this@MainActivity, file, fmt, payload.optString("title"))
+                                try {
+                                    startActivity(Intent.createChooser(intent, "Partager la discussion"))
+                                } catch (_: Throwable) {
+                                    toast("Aucune application de partage disponible.")
+                                }
+                            } else {
+                                pendingExportFile = file to fmt
+                                val saveIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                    addCategory(Intent.CATEGORY_OPENABLE)
+                                    type = fmt.mime
+                                    putExtra(Intent.EXTRA_TITLE, file.name)
+                                }
+                                try {
+                                    startActivityForResult(saveIntent, reqExportDoc)
+                                } catch (_: Throwable) {
+                                    pendingExportFile = null
+                                    toast("Sélecteur de fichier indisponible.")
+                                }
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        runOnUiThread { if (!isDestroyed) toast("Erreur d’export : ${e.message ?: "inconnue"}") }
+                    }
+                }.start()
+            }
+
+            for (fmt in ConversationExporter.Format.entries) {
+                val glyph = when (fmt) {
+                    ConversationExporter.Format.PDF -> "file"
+                    ConversationExporter.Format.MARKDOWN -> "code"
+                    ConversationExporter.Format.TEXT -> "edit"
+                }
+                body.addView(sheetRow("Partager · ${fmt.label}", "Envoyer vers une application ou un contact", glyph) { doExport(fmt, share = true) })
+                body.addView(gap(8))
+            }
+            body.addView(separator())
+            body.addView(gap(8))
+            body.addView(sheetRow("Enregistrer PDF sur l’appareil", "Choisir le dossier de destination", "download") { doExport(ConversationExporter.Format.PDF, share = false) })
+            body.addView(gap(8))
+            body.addView(sheetRow("Enregistrer Markdown (.md)", "Copie complète avec blocs de code", "download") { doExport(ConversationExporter.Format.MARKDOWN, share = false) })
+        }
+    }
+
+    private fun openSandboxPreview(sid: String?, initialUrl: String? = null) {
+        SandboxPreviewDialog.show(
+            this,
+            sessionId = sid,
+            initialUrl = initialUrl,
+            discover = { s, cb ->
+                Thread {
+                    val info = try {
+                        if (pythonReady) JSONObject(py.callAttr("preview_discover", s.orEmpty()).toString())
+                        else JSONObject().put("ok", false)
+                    } catch (_: Throwable) { JSONObject().put("ok", false) }
+                    runOnUiThread { if (!isFinishing && !isDestroyed) cb(info) }
+                }.start()
+            },
+            loadHtml = { s, rel, cb ->
+                Thread {
+                    val res = try {
+                        JSONObject(py.callAttr("read_preview_html", s, rel).toString())
+                    } catch (e: Throwable) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "Lecture impossible")
+                    }
+                    runOnUiThread { if (!isFinishing && !isDestroyed) cb(res) }
+                }.start()
+            },
+            stopServer = { s, cb ->
+                Thread {
+                    val ok = try {
+                        JSONObject(py.callAttr("web_preview_stop", s).toString()).optBoolean("success", false)
+                    } catch (_: Throwable) { false }
+                    runOnUiThread { if (!isFinishing && !isDestroyed) cb(ok) }
+                }.start()
+            }
+        )
     }
 
     private fun startupDiagnostics(error: Throwable): String {
@@ -256,11 +402,7 @@ class MainActivity : Activity() {
     }
 
     private fun launchInitialScreen(saved: Bundle?) {
-        var id = saved?.getString("session") ?: intent?.getStringExtra(AutomationExecutionService.EXTRA_SESSION)
-        if (id == null && saved == null && !StudioDesign.isDemoSeeded(this)) {
-            StudioDesign.markDemoSeeded(this)
-            id = openDemoConversation(force = false)
-        }
+        val id = saved?.getString("session") ?: intent?.getStringExtra(AutomationExecutionService.EXTRA_SESSION)
         if (id != null && saved?.containsKey("followEnd") == true) {
             historyVisible[id] = saved.getInt("historyCount", 20)
             restoredPosition = TranscriptScroll.Position(saved.getBoolean("followEnd"), saved.getLong("anchorId"), saved.getInt("anchorOffset"), saved.getInt("anchorY"))
@@ -415,6 +557,8 @@ class MainActivity : Activity() {
         if (pythonReady) currentSession?.let { if (screen == "chat") showChat(it) }
     }
     override fun onDestroy() {
+        voice?.shutdown()
+        voice = null
         PreviewBridge.clear(this)
         streamReader.shutdownNow()
         chatLoader.shutdownNow()
@@ -564,6 +708,10 @@ class MainActivity : Activity() {
         row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
         val sid = currentSession
         if (screen == "chat" && sid != null && chatLoadingId != sid) {
+            if (currentMode == "code") {
+                row.addView(iconButton("monitor", "Aperçu du bac à sable", primary) { openSandboxPreview(sid) }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            }
+            row.addView(iconButton("share", "Exporter ou partager la discussion", muted) { showExportSheet(sid) }, LinearLayout.LayoutParams(dp(48), dp(48)))
             row.addView(iconButton("files", "Fichiers du workspace de cette discussion", muted) { showSessionFiles(sid) }, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
         val end = if (isHomeDraft) {
@@ -644,7 +792,17 @@ class MainActivity : Activity() {
             { item -> dismiss(); sessionOptions(item) },
             if (overlay) ({ closeDrawer() }) else null,
             section, project,
-            connectorCount = configuredConnectorCount()
+            connectorCount = configuredConnectorCount(),
+            onSearch = if (pythonReady) { query, cb ->
+                try {
+                    chatLoader.execute {
+                        val matches = try {
+                            JSONArray(py.callAttr("search_sessions", query, section, project ?: "").toString())
+                        } catch (_: Throwable) { JSONArray() }
+                        runOnUiThread { if (!isFinishing && !isDestroyed) cb(matches) }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {}
+            } else null
         )
         sidebarView = side
         if (pythonReady) {
@@ -1062,12 +1220,13 @@ class MainActivity : Activity() {
     private fun sessionOptions(session:JSONObject) {
         val id=session.getString("id"); val title=session.optString("title"); val pinned=session.optInt("pinned")==1
         sheet("Discussion", title) { body, dialog ->
-            body.addView(sheetRow("Renommer", "Modifier le nom affiché") { dialog.dismiss(); renameSession(id,title) }); body.addView(gap(8))
-            body.addView(sheetRow(if(pinned) "Désépingler" else "Épingler", "Retrouver rapidement cette discussion") {
+            body.addView(sheetRow("Renommer", "Modifier le nom affiché", "edit") { dialog.dismiss(); renameSession(id,title) }); body.addView(gap(8))
+            body.addView(sheetRow("Exporter / partager", "PDF, Markdown ou texte brut", "share") { dialog.dismiss(); showExportSheet(id) }); body.addView(gap(8))
+            body.addView(sheetRow(if(pinned) "Désépingler" else "Épingler", "Retrouver rapidement cette discussion", "pin") {
                 val result=try{JSONObject(py.callAttr("pin_session",id,!pinned).toString())}catch(e:Exception){JSONObject().put("ok",false).put("error",e.message)}
                 if(result.optBoolean("ok")){dialog.dismiss();refreshCurrentScreen()}else toast(result.optString("error","Épinglage impossible"))
             }); body.addView(gap(8))
-            body.addView(sheetRow("Supprimer", "Supprimer uniquement la copie locale") { dialog.dismiss(); confirmDelete(id) })
+            body.addView(sheetRow("Supprimer", "Supprimer uniquement la copie locale", "trash") { dialog.dismiss(); confirmDelete(id) })
         }
     }
     private fun renameSession(id:String, old:String) {
@@ -1213,6 +1372,23 @@ class MainActivity : Activity() {
         footer.addView(goodBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
         footer.addView(badBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
 
+        val speakBtn = FrameLayout(this).apply { isClickable = true; isFocusable = true }
+        fun refreshSpeak(activeId: Long?) {
+            val isSpeaking = activeId == messageId
+            speakBtn.removeAllViews()
+            speakBtn.addView(icon(if (isSpeaking) "stop" else "volume", if (isSpeaking) primary else muted), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+            speakBtn.background = touch(if (isSpeaking) pale else Color.TRANSPARENT, 10)
+            speakBtn.contentDescription = if (isSpeaking) "Arrêter la lecture audio" else "Lire la réponse à voix haute"
+        }
+        speakRefreshers[messageId] = { activeId -> if (speakBtn.isAttachedToWindow) refreshSpeak(activeId) }
+        speakBtn.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) { speakRefreshers[messageId] = { id -> refreshSpeak(id) } }
+            override fun onViewDetachedFromWindow(v: View) { speakRefreshers.remove(messageId) }
+        })
+        refreshSpeak(voice?.speakingId)
+        speakBtn.setOnClickListener { voiceEngine().toggleSpeak(messageId, text) }
+        footer.addView(speakBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
+
         if (durationMs != null) {
             val seconds = (durationMs + 500) / 1000
             val elapsed = if (seconds < 60) "${seconds} s" else "${seconds / 60} min ${seconds % 60} s"
@@ -1295,7 +1471,6 @@ class MainActivity : Activity() {
         val position = if (transcriptKey == id && activeTranscript?.isAttachedToWindow == true) activeTranscript?.mark() else restoredPosition ?: preservedScrollY?.let { TranscriptScroll.Position(false, 0, 0, it) }; restoredPosition = null
         currentSession = if (newDraft) null else id; currentMode = session.optString("mode", "work"); currentProjectId = if (session.isNull("project_id")) null else session.optString("project_id").takeIf { it.isNotBlank() }; newConversationMode = currentMode; screen = "chat"; frame()
         val sessionTitle = session.optString("title").ifBlank { "Nouvelle discussion" }
-        val isDemoThread = sessionTitle == "Audit architecture & rapport"
         val engineCaption = InferenceStore.activeModelLabel(this)
         root.addView(topBar(sessionTitle, modeName(currentMode) + " · " + engineCaption)); root.addView(separator())
         val scroll = TranscriptScroll(this); scroll.id = R.id.chat_timeline
@@ -1438,7 +1613,7 @@ class MainActivity : Activity() {
                             this, scroll::inspectControl,
                             { page, cb -> readActivity("activity_page", t, page.toLong(), cb) },
                             { key, cb -> readActivity("activity_detail", t, key, cb) },
-                            initialExpanded = isDemoThread
+                            initialExpanded = false
                         ).also { slot.addView(it); slot.addView(gap(10)) }
                     }
                     band.bind(g, active && tailTurn == t); continue
@@ -1575,6 +1750,43 @@ class MainActivity : Activity() {
             compose.addView(action("Reprendre la discussion", pale, primary) { recoverChat(id, if (session.isNull("conversation_url")) "" else session.optString("conversation_url", "")) })
             compose.addView(gap(6))
         }
+        if (currentMode == "code" && !newDraft && pythonReady) {
+            val previewBanner = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = touch(pale, 12, primary)
+                isClickable = true; isFocusable = true
+                visibility = View.GONE
+            }
+            val dotP = View(this).apply { background = shape(success, 99) }
+            val textP = label("Aperçu actif", 12.5f, primary, true)
+            previewBanner.addView(dotP, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
+            previewBanner.addView(textP, LinearLayout.LayoutParams(0, -2, 1f))
+            previewBanner.addView(label("Ouvrir ›", 12.5f, primary, true))
+            compose.addView(previewBanner)
+            compose.addView(gap(6))
+            try {
+                streamReader.execute {
+                    val info = try { JSONObject(py.callAttr("preview_discover", id).toString()) } catch (_: Throwable) { JSONObject() }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed || !previewBanner.isAttachedToWindow) return@runOnUiThread
+                        val running = info.optBoolean("running")
+                        val url = info.optString("url")
+                        val htmls = info.optJSONArray("html_files")
+                        if (running && url.isNotBlank()) {
+                            textP.text = "Serveur d’aperçu actif · :${info.optInt("port")}"
+                            previewBanner.visibility = View.VISIBLE
+                            previewBanner.setOnClickListener { openSandboxPreview(id, url) }
+                        } else if (htmls != null && htmls.length() > 0) {
+                            textP.text = "Aperçu disponible · ${htmls.optString(0).substringAfterLast('/')}"
+                            dotP.background = shape(primary, 99)
+                            previewBanner.visibility = View.VISIBLE
+                            previewBanner.setOnClickListener { openSandboxPreview(id, null) }
+                        }
+                    }
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {}
+        }
         val pending = attachments[id] ?: mutableListOf()
         if (pending.isNotEmpty()) for (item in pending.toList()) {
             compose.addView(attachmentCard(item) { attachments[id]?.remove(item); File(item.optString("path")).delete(); showChat(id) }); compose.addView(gap(6))
@@ -1641,6 +1853,23 @@ class MainActivity : Activity() {
             setOnClickListener { showModelPickerSheet() }
         }
         controls.addView(enginePill, LinearLayout.LayoutParams(0, dp(48), 1f))
+
+        val micBtn = FrameLayout(this).apply {
+            contentDescription = "Dictée vocale"
+            isClickable = true; isFocusable = true; isEnabled = !busy
+            background = touch(Color.TRANSPARENT, 99)
+            addView(icon("mic", muted), FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER))
+            setOnClickListener { startMicWithPermission(input) }
+        }
+        refreshMicUi = { listening ->
+            if (micBtn.isAttachedToWindow) {
+                micBtn.removeAllViews()
+                micBtn.addView(icon(if (listening) "stop" else "mic", if (listening) danger else muted), FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER))
+                micBtn.background = touch(if (listening) dangerTint else Color.TRANSPARENT, 99)
+                micBtn.contentDescription = if (listening) "Arrêter la dictée vocale" else "Dictée vocale"
+            }
+        }
+        controls.addView(micBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         val isSending = busy && busySession == id
         val sendIcon = FrameLayout(this).apply {
@@ -2285,6 +2514,9 @@ class MainActivity : Activity() {
         val uri=data?.data
         if(request==301){val saved=selectedFile;selectedFile=null;val f=saved?.let{File(it)}?:return;if(!temporary(f))return
             if(result!=RESULT_OK||uri==null){f.delete();return};Thread{try{f.inputStream().use{src->val out=contentResolver.openOutputStream(uri)?:throw java.io.IOException("Destination indisponible");out.use{src.copyTo(it)}};runOnUiThread{toast("Copie exportée")}}catch(_:Exception){runOnUiThread{toast("Export impossible")}}finally{f.delete()}}.start();return}
+        if(request==reqExportDoc){val pair=pendingExportFile;pendingExportFile=null;if(result!=RESULT_OK||uri==null||pair==null)return
+            val (file, _)=pair
+            Thread{try{file.inputStream().use{src->val out=contentResolver.openOutputStream(uri)?:throw java.io.IOException("Destination indisponible");out.use{src.copyTo(it)}};runOnUiThread{toast("Discussion enregistrée")}}catch(_:Exception){runOnUiThread{toast("Enregistrement impossible")}}}.start();return}
         if(request==304){val pl=uploadPlace;uploadPlace=null;if(result!=RESULT_OK||uri==null||pl==null)return
             Thread{var tmp:File?=null;try{
                 var name="fichier";contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())name=it.getString(0)?:name};name=File(name.replace('\\','/')).name.filter{it.code>=32}.trim().trim('.').take(150).ifBlank{"fichier"}
@@ -2482,13 +2714,6 @@ class MainActivity : Activity() {
             settingsRow(g, "files", "Fichiers & exports", "Parcourir les volumes et exporter vers Téléchargements", addDivider = true) { showFiles() }
         }
 
-        settingsSection(body, "APERÇU & DÉMONSTRATION") { g ->
-            settingsRow(g, "chat", "Ouvrir la discussion de test", "Voir le rendu complet des messages, outils et tableaux") {
-                val demoId = openDemoConversation(force = false) ?: openDemoConversation(force = true)
-                if (demoId != null) showChat(demoId) else toast("Impossible de créer la discussion de test.")
-            }
-        }
-
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "—" }
         body.addView(label("NEMESIS · v$version", 12f, muted).apply {
             gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(14))
@@ -2675,26 +2900,8 @@ class MainActivity : Activity() {
     }
 
     fun showWebPreview(url:String) {
-        if (!url.matches(Regex("http://127\\.0\\.0\\.1:[0-9]{1,5}"))) { toast("URL d’aperçu locale refusée."); return }
-        sheet("Aperçu Web · Code", "Serveur local dans l’environnement Linux actif · $url") { body, dialog ->
-            val bar=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
-            val state=label("Chargement de l’aperçu…",12f,muted)
-            bar.addView(state,LinearLayout.LayoutParams(0,-2,1f))
-            body.addView(bar); body.addView(gap(7))
-            val web=WebView(this).apply {
-                setBackgroundColor(Color.WHITE); settings.javaScriptEnabled=true; settings.domStorageEnabled=true
-                settings.allowFileAccess=false; settings.allowContentAccess=false; settings.javaScriptCanOpenWindowsAutomatically=false
-                settings.setSupportZoom(true)
-                webViewClient=object:WebViewClient(){
-                    override fun onPageFinished(view:WebView?,loaded:String?){state.text=loaded ?: "Aperçu prêt"}
-                    override fun onReceivedError(view:WebView?,request:android.webkit.WebResourceRequest?,error:android.webkit.WebResourceError?){if(request?.isForMainFrame==true)state.text="Erreur : "+(error?.description ?: "chargement impossible")}
-                }
-                webChromeClient=WebChromeClient()
-            }
-            body.addView(web,LinearLayout.LayoutParams(-1,dp(530)))
-            web.loadUrl(url)
-            dialog.setOnDismissListener { web.stopLoading(); web.destroy() }
-        }
+        if (!url.matches(Regex("^http://(127\\.0\\.0\\.1|localhost):[0-9]{1,5}(/.*)?$"))) { toast("URL d’aperçu locale refusée."); return }
+        openSandboxPreview(currentSession, url)
     }
 
     private fun showGuestConsole(env:String,scope:String?){
@@ -2876,6 +3083,7 @@ class MainActivity : Activity() {
             val statusLine = label("", 12f, muted).apply { setPadding(dp(2), 0, 0, dp(6)) }
             val searchField = formField("Rechercher un modèle TokenHarbor…")
             var loadingCatalog = false
+            var filterMode = "all"
 
             fun populateModels(query: String = "") {
                 modelHost.removeAllViews()
@@ -2891,6 +3099,7 @@ class MainActivity : Activity() {
                     return
                 }
                 val filtered = all
+                    .filter { filterMode != "free" || it.optString("id").endsWith(":free", ignoreCase = true) }
                     .filter { it.optString("id").contains(query, ignoreCase = true) }
                     .sortedByDescending { it.optString("id").endsWith(":free", ignoreCase = true) }
                 val freeCount = all.count { it.optString("id").endsWith(":free", ignoreCase = true) }
@@ -3047,6 +3256,25 @@ class MainActivity : Activity() {
             }
             body.addView(headerModels)
             body.addView(statusLine)
+            val filterBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(8)) }
+            val fAll = label("Tous", 12f, strong, true)
+            val fFree = label("Gratuits (:free)", 12f, muted, false)
+            fun styleFilters() {
+                fAll.setTextColor(if (filterMode == "all") primary else muted)
+                fAll.background = touch(if (filterMode == "all") pale else surfaceWarm, 99, if (filterMode == "all") primary else line)
+                fFree.setTextColor(if (filterMode == "free") primary else muted)
+                fFree.background = touch(if (filterMode == "free") pale else surfaceWarm, 99, if (filterMode == "free") primary else line)
+            }
+            for ((v, key) in listOf(fAll to "all", fFree to "free")) {
+                v.gravity = Gravity.CENTER
+                v.minHeight = dp(48)
+                v.setPadding(dp(14), dp(8), dp(14), dp(8))
+                v.isClickable = true; v.isFocusable = true
+                v.setOnClickListener { filterMode = key; styleFilters(); populateModels(searchField.text.toString()) }
+                filterBar.addView(v, LinearLayout.LayoutParams(-2, dp(48)).apply { marginEnd = dp(8) })
+            }
+            styleFilters()
+            body.addView(filterBar)
             body.addView(searchField)
             body.addView(gap(10))
             val listScroll = ScrollView(this).apply { addView(modelHost) }
