@@ -128,3 +128,19 @@ Limites restantes : l'APK `armeabi-v7a` n'est pas exécutable sur les
 runners GitHub x86_64 — il est vérifié statiquement (pureté ABI, ELF,
 signature) et le rootfs armhf est contrôlé sur l'hôte CI, mais
 l'exécution ARM32 réelle reste à confirmer sur appareil physique.
+
+## Correctifs appareils réels (2026-12-25, retours utilisateur)
+
+- **Vérification post-installation tolérante aux crashes** : sur un ARM32
+  réel, `sudo` répondait `root` puis un processus auxiliaire segfaultait
+  (exit 139) et faisait échouer toute l'installation. La vérification est
+  maintenant scindée (requis ×2 tentatives ; sudo isolé ×3 tentatives,
+  succès accepté si la sortie « root » est produite même si le processus
+  meurt ensuite) et les timeouts du bootstrap suivent la même boucle de
+  réessai que les échecs d'exit.
+- **Activation du rootfs sans `renameat2`** : sur un x86 réel, l'activation
+  échouait avec `[Errno 38] Function not implemented` (ENOSYS : vieux
+  noyau < 3.15 ou seccomp Android). Repli sur un rename simple gardé par
+  une double vérification de non-existence de la cible ; le staging est
+  conservé en cas d'échec, une nouvelle tentative d'installation reprend
+  sans retélécharger le rootfs.
