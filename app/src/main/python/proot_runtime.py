@@ -844,18 +844,27 @@ def _bootstrap_tools(distro, guest, progress=None):
         # every main package 'no such package', exit 34). The command is idempotent:
         # apk/apt resume from their caches and the identity step tolerates an
         # existing nemesis account. Retry the whole attempt up to 3 times.
-        completed=None; output=''; log_path=''
+        completed=None; output=''; log_path=''; failed_code=1
         for attempt in range(1,4):
             if attempt>1 and progress: progress('packages',76,'Nouvelle tentative d\u2019installation des paquets (%d/3)\u2026' % attempt)
-            completed = subprocess.run(args, env=package_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       timeout=1800, check=False)
-            output = completed.stdout.decode('utf-8', 'replace')
+            try:
+                completed = subprocess.run(args, env=package_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                           timeout=1800, check=False)
+                failed_code = completed.returncode
+                output = completed.stdout.decode('utf-8', 'replace')
+            except subprocess.TimeoutExpired as exc:
+                # A timeout must follow the same retry path as a failed exit;
+                # letting it escape would skip the remaining attempts.
+                completed = None
+                failed_code = 124
+                partial = exc.stdout or b""
+                output = (partial.decode('utf-8', 'replace') if isinstance(partial, bytes) else str(partial)) + "\n[délai dépassé après 1800 s]"
             if repo:output=re.sub(r'http://127\.0\.0\.1:[0-9]+/[a-f0-9]{32}/','[relais Alpine local]/',output)
             log_path = _append_log(distro, 'packages-%d' % attempt, output)
-            if completed.returncode==0: break
-            if attempt<3 and progress: progress('packages',76,'Echec de la tentative %d (code %d) ; nouvel essai\u2026' % (attempt,completed.returncode))
+            if failed_code==0: break
+            if attempt<3 and progress: progress('packages',76,'Echec de la tentative %d (code %d) ; nouvel essai\u2026' % (attempt,failed_code))
     _append_log(distro, 'packages', output)
-    if completed.returncode != 0:
+    if failed_code != 0:
         # On conserve le DÉBUT de la sortie : les diagnostics de PRoot
         # (« Detected broken PTRACE_POKEDATA », « ptrace(POKEDATA) »…) y sont
         # écrits, alors qu'ils étaient systématiquement coupés par la seule
@@ -863,19 +872,53 @@ def _bootstrap_tools(distro, guest, progress=None):
         raise RuntimeError(
             "Installation/configuration des paquets échouée (code %d).\n"
             "Journal complet : %s\n\n--- début de la sortie ---\n%s\n--- fin de la sortie ---\n%s" % (
-                completed.returncode, log_path or "(non écrit)", output[:3000], output[-3000:]))
-    verify_command=("command -v git python3 node npm sudo >/dev/null && "
-                    "grep -qx nemesis /etc/hostname && id nemesis && "
-                    "printf 'nemesis123\\n' | su -s /bin/sh -c 'sudo -S -p NEMESIS_PROMPT id -un' nemesis")
+                failed_code, log_path or "(non écrit)", output[:3000], output[-3000:]))
+    def _verify_run(command):
+        try:
+            done = subprocess.run(args[:-3] + ["/bin/sh", "-c", command], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False)
+            return done.returncode, done.stdout.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired as exc:
+            partial = exc.stdout or b""
+            text = partial.decode("utf-8", "replace") if isinstance(partial, bytes) else str(partial)
+            return 124, text + "\n[délai de vérification dépassé]"
+
+    # Required checks (tools present, hostname, nemesis account): retry once
+    # so a transient PRoot hiccup cannot fail a completed installation.
+    required_command = ("command -v git python3 node npm sudo >/dev/null && "
+                        "grep -qx nemesis /etc/hostname && id nemesis")
     if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
-        verify_command+=' && '+_ARM_CHECK
-    verify = subprocess.run(args[:-3] + ["/bin/sh", "-c", verify_command], env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
-    verify_output = verify.stdout.decode("utf-8", "replace")
-    _append_log(distro, "verify", verify_output)
-    if verify.returncode != 0:
-        raise RuntimeError("Vérification post-installation (outils/hostname/compte/sudo) échouée (code %d):\n%s" %
-                           (verify.returncode, verify_output[-2500:]))
+        required_command += ' && '+_ARM_CHECK
+    required_code, required_output = 1, ""
+    for _attempt in range(2):
+        required_code, required_output = _verify_run(required_command)
+        if required_code == 0: break
+    _append_log(distro, "verify", required_output)
+    if required_code != 0:
+        raise RuntimeError("Vérification post-installation (outils/hostname/compte) échouée (code %d):\n%s" %
+                           (required_code, required_output[-2500:]))
+
+    # Sudo functional check, isolated and retried. Observed on a real ARM32
+    # device (install-alpine.log): sudo DID work and print "root", then an
+    # ancillary su/sudo process segfaulted during cleanup (exit 139) and the
+    # old single-shot verify failed the whole install. Accept success on
+    # exit 0 OR on the expected user-name output even if the process then
+    # died abnormally; only fail when sudo never proves it worked.
+    sudo_command = "printf 'nemesis123\\n' | su -s /bin/sh -c 'sudo -S -p NEMESIS_PROMPT id -un' nemesis"
+    def _sudo_ok(code, out):
+        return code == 0 or any(line.strip() == "root" for line in out.splitlines())
+    sudo_code, sudo_output = 1, ""
+    for _attempt in range(3):
+        sudo_code, sudo_output = _verify_run(sudo_command)
+        if _sudo_ok(sudo_code, sudo_output): break
+    _append_log(distro, "verify-sudo", sudo_output)
+    if not _sudo_ok(sudo_code, sudo_output):
+        raise RuntimeError("Vérification post-installation (sudo nemesis) échouée (code %d):\n%s" %
+                           (sudo_code, sudo_output[-2500:]))
+    if sudo_code != 0:
+        _append_log(distro, "verify-sudo",
+                    "AVERTISSEMENT: sudo a produit la sortie attendue (root) mais le processus "
+                    "s'est terminé anormalement (code %d) ; succès accepté." % sudo_code)
     if progress: progress("verify",96,"Outils, hostname nemesis et accès sudo vérifiés.")
 
 

@@ -567,7 +567,7 @@ class MobileTests(unittest.TestCase):
                      patch.object(runtime.subprocess,'run',side_effect=run):
                     runtime._bootstrap_tools(distro,guest,lambda phase,percent,detail:phases.append((phase,percent)))
                 command=calls[0][-1]
-                self.assertIn('sudo -S',calls[1][-1])
+                self.assertTrue(any('sudo -S' in c[-1] for c in calls))
                 if distro=='alpine':
                     self.assertIn("apk update && apk add --no-cache",command)
                     self.assertNotIn("|http://",command)
@@ -586,6 +586,61 @@ class MobileTests(unittest.TestCase):
                     self.assertIn('203.0.113.8 deb.debian.org',hosts)
                     self.assertIn('203.0.113.8 security.debian.org',hosts)
                 self.assertEqual(phases,[('packages',76),('verify',96)])
+
+    def test_proot_verify_accepts_sudo_segfault_after_expected_output(self):
+        """sudo répond 'root' puis segfault (139) : l'installation doit réussir.
+
+        Observé sur appareil ARM32 réel : su/sudo imprime le résultat puis un
+        processus auxiliaire meurt (signal 11) ; l'ancien verify mono-tentative
+        faisait échouer toute l'installation malgré un sudo fonctionnel.
+        """
+        import tempfile, subprocess
+        import proot_runtime as runtime
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); files=root/'files'; native=root/'native'; guest=root/'guest'
+            (guest/'etc').mkdir(parents=True); native.mkdir()
+            for name in ('libproot.so','libproot-loader.so','libtalloc.so','libandroid-shmem.so'):
+                (native/name).write_bytes(b'x')
+            results=[
+                subprocess.CompletedProcess([],0,b'packages ok'),
+                subprocess.CompletedProcess([],0,b'uid=1000(nemesis)'),
+                subprocess.CompletedProcess([],139,b"We trust you have received the usual lecture\nroot\n"),
+            ]
+            calls=[]
+            def run(args,**kwargs):
+                calls.append(args)
+                return results[len(calls)-1]
+            with patch.object(runtime,'_FILES_DIR',str(files)), \
+                 patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
+                 patch.object(runtime,'_DNS_SERVERS',''), \
+                 patch.object(runtime.subprocess,'run',side_effect=run):
+                runtime._bootstrap_tools('alpine',guest,None)  # must not raise
+            self.assertEqual(len(calls),3)
+
+    def test_proot_verify_rejects_genuinely_broken_sudo(self):
+        """sudo qui ne répond jamais 'root' : échec franc après 3 tentatives."""
+        import tempfile, subprocess
+        import proot_runtime as runtime
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); files=root/'files'; native=root/'native'; guest=root/'guest'
+            (guest/'etc').mkdir(parents=True); native.mkdir()
+            for name in ('libproot.so','libproot-loader.so','libtalloc.so','libandroid-shmem.so'):
+                (native/name).write_bytes(b'x')
+            calls=[]
+            def run(args,**kwargs):
+                calls.append(args)
+                if len(calls)<=2: return subprocess.CompletedProcess([],0,b'ok')
+                return subprocess.CompletedProcess([],1,b'Sorry, try again.\n')
+            with patch.object(runtime,'_FILES_DIR',str(files)), \
+                 patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
+                 patch.object(runtime,'_DNS_SERVERS',''), \
+                 patch.object(runtime.subprocess,'run',side_effect=run):
+                with self.assertRaisesRegex(RuntimeError,'sudo nemesis'):
+                    runtime._bootstrap_tools('alpine',guest,None)
+            # paquets + requis + 3 tentatives sudo
+            self.assertEqual(len(calls),5)
 
     def test_proot_seeds_current_app_ca_bundle_into_guest(self):
         import tempfile
