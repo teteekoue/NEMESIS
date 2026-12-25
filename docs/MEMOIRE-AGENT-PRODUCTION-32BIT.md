@@ -1,0 +1,102 @@
+# Mémoire d'agent — Production des binaires 32-bit (armeabi-v7a + x86)
+
+> Objet : reproduire en quelques minutes des APK 32-bit dont Alpine et
+> Debian s'installent sans erreur, sans repasser par les jours de
+> diagnostic déjà dépensés. Contexte validé le **2026-12-25** : run CI
+> `51830875623` vert (émulateur), puis **confirmé par l'utilisateur sur
+> appareils réels x86 ET ARM32** : les deux versions fonctionnent.
+>
+> Voir aussi `docs/BUILD-32BIT-CI.md` (workflow détaillé) et les règles
+> du dépôt dans `AGENTS.md` (aucun secret/token dans Git, ne jamais
+> désinstaller/effacer sans sauvegarde vérifiée).
+
+## 1. Méthode rapide (checklist)
+
+1. **Ne pas fabriquer d'APK en local ni d'embarqué.** Les environnements
+   se téléchargent *après* l'installation de l'APK (méthode historique,
+   aucun rootfs dans l'APK). Deux APK séparés, un seul ABI chacun :
+   `NEMESIS-v0.1.0-beta.18-32bit-armeabi-v7a.apk` et
+   `...-x86.apk` (versionCode 23, beta.18, minSdk 26).
+2. **Utiliser le workflow existant** `.github/workflows/build-32bit-apks.yml`.
+   Un push sur `arena/**` le déclenche (le `workflow_dispatch` ne marche
+   que depuis la branche par défaut). Jobs : `verify-host`
+   (`scripts/ci/verify_rootfs.py` + tests Python) → `build` ×2 ABI
+   (`-PnemesisAbis=<abi> :app:assembleRelease` + androidTest,
+   `scripts/ci/verify_apk.py`) → `emulator-x86` (API 29 `google_apis`
+   x86_64, AVD `pixel_4`, `-memory 4096`).
+3. **Lire les commentaires de commit du run** : c'est la seule source de
+   vérité accessible hors CI (les logs/téléchargements d'artefacts
+   échouent depuis le sandbox). Ordre attendu : precheck → Alpine →
+   logcat/dmesg → Debian. Exiger `OK (1 test)` + ligne `proof=` pour
+   chaque distro avant de livrer.
+4. **CI ne prouve que le x86.** L'armeabi-v7a n'est que vérifié
+   statiquement (pureté ABI/ELF/signature, rootfs armhf sur l'hôte) :
+   la validation d'exécution ARM32 se fait sur l'appareil réel.
+5. **Livraison = artefacts du run** (`nemesis-32bit-<abi>`), **jamais de
+   release GitHub** (consigne utilisateur permanente — une release
+   créée par un ancien run doit être supprimée avec son tag).
+6. **Signature** : sans les secrets `NEMESIS_KEYSTORE_*`, la clé CI est
+   éphémère par run → l'utilisateur doit désinstaller le build
+   précédent avant d'en installer un nouveau. Avec les secrets, les
+   builds CI s'installent les uns sur les autres.
+
+Prérequis CI déjà dans le workflow (ne pas retirer) : Java 21,
+**Python 3.11** (exigé par Chaquopy), SDK `platforms;android-36`,
+`build-tools;36.0.0`, `ndk;27.3.13750724`, `ndk;28.2.13676358`,
+`cmake;3.22.1`, retry Gradle unique (résolution de plugin transitoire).
+
+## 2. Bugs rencontrés → causes → correctifs (à ne pas réintroduire)
+
+| # | Symptôme | Cause racine | Correctif (fichiers) |
+|---|----------|--------------|----------------------|
+| 1 | Alpine x86 : échec code 34, `WARNING: fetching …/main/APKINDEX.tar.gz temporary error`, tous les paquets « no such package » | Le guest récupérait les index/packages en direct sur le CDN : un seul échec transitoire tuait tout | Miroir local **loopback signé** aussi sur x86 (l'hôte Android télécharge en HTTPS vérifié, le guest ne parle qu'à `127.0.0.1`) + **3 tentatives** sur l'étape paquets (idempotente). `proot_runtime.py`, `alpine_install_transport.py` |
+| 2 | Debian : `dpkg: error creating new backup file '/var/lib/dpkg/status-old': Permission denied`, puis apt refuse tout (« dpkg was interrupted ») | `linkat()` échoue en `EACCES` sous PRoot (i686) alors que touch/cp/mv/O_EXCL passent ; dpkg crée son backup par hardlink | PRoot **`--link2symlink`** (traduit link→symlink) pour **Debian uniquement** : bootstrap, `_run_guest`, exécution, terminal, preview (`_launch(..., link2symlink=...)`). + `dpkg --configure -a` encadrant l'installation pour résorber les transactions interrompues |
+| 3 | Debian : `visudo` — `/etc/sudoers.d/README: bad permissions, should be mode 0440` | Les fichiers installés par dpkg sous PRoot héritent de l'umask Android (077) | `chmod 0440 /etc/sudoers /etc/sudoers.d/*` dans l'étape identité (commune Alpine+Debian) avant `visudo -c` |
+| 4 | Debian installée mais l'app la croit « jamais prête » (échec sans message) | `_mark_toolchain_ready` réécrivait le marqueur avec `split()[0]` : version `13 (Trixie)` tronquée en `13`, `_is_ready` ne matchait plus jamais | Extraire la version par `rsplit(None, 1)` (la taille est le *dernier* token) + tolérer les marqueurs déjà corrompus dans `_is_ready`/`_installed_size_cached` (`_marker_matches`). **Leçon : une version peut contenir des espaces.** |
+| 5 | ARM32 réel : « Vérification post-installation échouée (code 139) », segfault *après* un `sudo` fonctionnel (`root` imprimé) | Un processus auxiliaire su/sudo meurt (signal 11) pendant le cleanup ; l'ancien verify mono-tentative faisait échouer toute l'installation | Verify **scindé** : requis (outils/hostname/compte, 2 essais) + sudo isolé (3 essais, succès accepté si la sortie contient `root` même si exit ≠ 0) ; les timeouts suivent la même boucle de retry (code 124) |
+| 6 | x86 réel : `[Errno 38] Function not implemented` à l'activation du rootfs Alpine | `renameat2(RENAME_NOREPLACE)` absent (noyau < 3.15) ou bloqué par le seccomp Android | Repli dans `_activate_rootfs` : rename simple **gardé** (double vérification cible absente, jamais d'écrasement) sur ENOSYS/EINVAL/EOPNOTSUPP ou wrapper absent ; le staging est conservé → la reprise ne retélécharge pas |
+| 7 | APK x86 « ne s'installe pas » sur l'appareil | Signature éphémère du run ≠ clé de la beta.17.1 déjà installée (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`), pas un problème d'ABI | Désinstaller l'ancien build avant (ou définir les secrets keystore du dépôt). Ne pas conclure « ABI incompatible » sans le message d'installation exact |
+
+## 3. Pièges CI / émulateur (déjà résolus — ne pas revenir en arrière)
+
+- **AVD jamais créé** : avdmanager demande un profil matériel et rejette
+  la réponse `no` (« no is not a valid reply ») → répondre par des lignes
+  vides (`yes '' | avdmanager create … -d pixel_4 --force`), épingler
+  `ANDROID_AVD_HOME=$HOME/.android/avd` et **vérifier** que `ci29.ini`
+  existe avant de lancer l'émulateur.
+- **Crashs aléatoires « System has crashed » en émulateur** : sur le
+  profil minimal par défaut (320×640), `system_server` mourait par OOM
+  Java (growth limit 16 Mo) dans un thread sans rapport. Correctif :
+  profil `pixel_4` + `-memory 4096`.
+- **Runs qui ne finissent jamais** : `adb wait-for-device` attend
+  indéfiniment si l'émulateur est mort au démarrage, et GNU `timeout`
+  sans `-k` ne tue pas un processus qui ignore SIGTERM. → **tout**
+  appel `adb`/`sdkmanager`/`avdmanager` du job émulateur est borné par
+  `timeout -k 30 …`, `am instrument` tué à 2400 s (Alpine) / 2700 s
+  (Debian), force-stop entre les distros, attente de récupération bornée.
+- **File d'attente par branche** : un run en cours bloque les suivants
+  (`concurrency` par ref, sans annulation). Pousser un correctif
+  remplace le run *en attente*, jamais celui *en cours* ; un job
+  émulateur vit au maximum 180 min. L'annulation par l'API est refusée
+  au token du sandbox (403) : ne pas compter dessus.
+- **Sandbox** : pas de Java/SDK/adb, téléchargements de rootfs/logs/
+  artefacts en échec (EOF) — les vérifications rootfs et les motifs
+  d'erreur se vivent sur l'hôte GitHub et dans les commentaires de
+  commit (`scripts/ci/post_commit_comment.py`).
+- Côté tests Android : utiliser `InstrumentationRegistry.getArguments()`
+  (pas `.arguments`) et envelopper les résultats Python en
+  `json.dumps` avant de les lire côté Kotlin.
+
+## 4. Invariants à préserver
+
+- `PRoot --link2symlink` : **Debian uniquement** (Alpine/apk garde de
+  vrais hardlinks ; le mécanisme est vérifié présent dans les 4 builds
+  PRoot `jniLibs`).
+- Toute nouvelle étape d'installation doit être **idempotente et
+  reprenable** : rootfs conservé en cas d'échec, reprise au stade
+  paquets sans retélécharger l'archive.
+- Toute vérification ajoutée doit **réessayer** et tolérer un crash
+  *après* production de la sortie attendue, plutôt que de condamner une
+  installation réussie.
+- Aucune release GitHub, aucun secret dans le dépôt, aucune donnée de
+  l'appareil (`/sdcard/Nemesis`, session DeepSeek) touchée par les tests.
