@@ -774,7 +774,22 @@ def _bootstrap_tools(distro, guest, progress=None):
         # "E: dpkg was interrupted" — including the final apt-get clean.
         # Recover explicitly before installing and finish configuration
         # after installing, before the identity step and the clean.
-        command = ("(dpkg --configure -a || true) && "
+        # Diagnostic (temporary): dpkg fails with "error creating new backup
+        # file '/var/lib/dpkg/status-old': Permission denied" on the CI
+        # emulator. Probe write/cp/rename on /var/lib/dpkg at the very start
+        # of the command so the evidence lands in the install log head.
+        diag = ("echo NEMESIS-DIAG-BEGIN; id; "
+                "ls -ld /var /var/lib /var/lib/dpkg 2>&1; "
+                "ls -l /var/lib/dpkg/status /var/lib/dpkg/status-old 2>&1; "
+                "touch /var/lib/dpkg/.nemesis-write-test && echo DIAG-WRITE-OK || echo DIAG-WRITE-FAIL; "
+                "rm -f /var/lib/dpkg/.nemesis-write-test; "
+                "cp /var/lib/dpkg/status /var/lib/dpkg/status-old.diag 2>&1 && echo DIAG-CP-OK || echo DIAG-CP-FAIL; "
+                "rm -f /var/lib/dpkg/status-old.diag; "
+                "touch /var/lib/dpkg/.nemesis-rename-test && mv /var/lib/dpkg/.nemesis-rename-test /var/lib/dpkg/.nemesis-rename-test2 2>&1 && echo DIAG-RENAME-OK || echo DIAG-RENAME-FAIL; "
+                "rm -f /var/lib/dpkg/.nemesis-rename-test /var/lib/dpkg/.nemesis-rename-test2; "
+                "grep -c '^Status: install ok unpacked' /var/lib/dpkg/status 2>/dev/null || true; "
+                "echo NEMESIS-DIAG-END; ")
+        command = (diag + "(dpkg --configure -a || true) && "
                    "(apt-get " + apt_opts + " install -y --no-download --no-install-recommends " + debian_packages +
                    " || apt-get " + apt_opts + " install -y --no-install-recommends " + debian_packages +
                    ") && dpkg --configure -a && " + identity + " && apt-get " + apt_opts + " clean && rm -rf /var/lib/apt/lists/*")
@@ -785,6 +800,16 @@ def _bootstrap_tools(distro, guest, progress=None):
     _seed_guest_ca_bundle(guest)
     if distro == "debian":
         _prime_debian_mirror_hosts(guest)
+        # Host-side: make sure dpkg's status database is writable by the app
+        # user (extraction ownership is the app uid, but be explicit).
+        _dpkg_dir = guest / "var/lib/dpkg"
+        if _dpkg_dir.is_dir():
+            try: os.chmod(_dpkg_dir, 0o755)
+            except OSError: pass
+            _status = _dpkg_dir / "status"
+            if _status.is_file():
+                try: os.chmod(_status, 0o644)
+                except OSError: pass
     if progress: progress("packages",76,"Installation des paquets et configuration de l’utilisateur nemesis…")
     args = _guest_args(guest,command,libs)
     import contextlib
