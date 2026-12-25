@@ -787,6 +787,10 @@ def _bootstrap_tools(distro, guest, progress=None):
                 "rm -f /var/lib/dpkg/status-old.diag; "
                 "touch /var/lib/dpkg/.nemesis-rename-test && mv /var/lib/dpkg/.nemesis-rename-test /var/lib/dpkg/.nemesis-rename-test2 2>&1 && echo DIAG-RENAME-OK || echo DIAG-RENAME-FAIL; "
                 "rm -f /var/lib/dpkg/.nemesis-rename-test /var/lib/dpkg/.nemesis-rename-test2; "
+                "ln /var/lib/dpkg/status /var/lib/dpkg/status-old.lntest 2>&1 && echo DIAG-LINK-OK || echo DIAG-LINK-FAIL; "
+                "rm -f /var/lib/dpkg/status-old.lntest; "
+                "(set -o noclobber; echo x > /var/lib/dpkg/.nemesis-excl-test) 2>/dev/null && echo DIAG-EXCL-OK || echo DIAG-EXCL-FAIL; "
+                "rm -f /var/lib/dpkg/.nemesis-excl-test; "
                 "grep -c '^Status: install ok unpacked' /var/lib/dpkg/status 2>/dev/null || true; "
                 "echo NEMESIS-DIAG-END; ")
         command = (diag + "(dpkg --configure -a || true) && "
@@ -810,6 +814,15 @@ def _bootstrap_tools(distro, guest, progress=None):
             if _status.is_file():
                 try: os.chmod(_status, 0o644)
                 except OSError: pass
+                # dpkg fails to create its status-old backup under PRoot
+                # (EACCES) while coreutils create/rename fine; pre-create the
+                # backup host-side so dpkg only has to overwrite it.
+                _status_old = _dpkg_dir / "status-old"
+                if not _status_old.exists():
+                    try: os.link(_status, _status_old)
+                    except OSError:
+                        try: shutil.copyfile(_status, _status_old)
+                        except OSError: pass
     if progress: progress("packages",76,"Installation des paquets et configuration de l’utilisateur nemesis…")
     args = _guest_args(guest,command,libs)
     import contextlib
