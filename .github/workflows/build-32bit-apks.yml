@@ -279,13 +279,13 @@ jobs:
           export ANDROID_AVD_HOME="$HOME/.android/avd"
           mkdir -p "$ANDROID_AVD_HOME"
           timeout -k 30 60 avdmanager delete avd -n ci29 </dev/null >/dev/null 2>&1 || true
-          yes '' | timeout -k 30 300 avdmanager create avd -n ci29 -k "system-images;android-29;google_apis;x86_64" --force
+          yes '' | timeout -k 30 300 avdmanager create avd -n ci29 -k "system-images;android-29;google_apis;x86_64" -d pixel_4 --force
           echo "avdmanager exit=$?"
           timeout -k 10 60 emulator -list-avds || true
           ls -la "$ANDROID_AVD_HOME" || true
           if [ ! -f "$ANDROID_AVD_HOME/ci29.ini" ]; then echo "ERROR: AVD ci29.ini not created"; ls -laR "$HOME/.android" 2>/dev/null | head -n 60; fi
           echo "== launch emulator =="
-          nohup "$ANDROID_HOME/emulator/emulator" -avd ci29 -no-window -gpu off -no-audio -no-snapshot -no-boot-anim -accel on > emulator-run.log 2>&1 &
+          nohup "$ANDROID_HOME/emulator/emulator" -avd ci29 -no-window -gpu off -memory 4096 -no-audio -no-snapshot -no-boot-anim -accel on > emulator-run.log 2>&1 &
           EMU_PID=$!
           echo "emulator pid=$EMU_PID"
           timeout -k 30 600 adb wait-for-device
