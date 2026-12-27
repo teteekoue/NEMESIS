@@ -200,6 +200,65 @@ def _mark_toolchain_ready(path):
     except (OSError, IndexError): pass
 
 
+def _host_toolchain_proofs(path, distro):
+    """Preuves côté hôte, dans le rootfs extrait : aucune exécution guest.
+
+    Sur l'ARM32 réel, des processus guest segfaultent sous PRoot
+    (python3 au démarrage, sudo après sa sortie) alors que
+    l'installation est physiquement complète. Vérifier les fichiers
+    réellement présents dans le rootfs (binaires, base de paquets,
+    hostname, compte, sudoers) rend ces crashes sans effet sur la
+    fin de l'installation.
+
+    Rend la liste des preuves manquantes (vide = installation complète).
+    Les symlinks guest à cible absolue (ex. /bin/sh -> /bin/busybox)
+    sont testés par lstat/lexists, jamais résolus sur l'hôte Android.
+    """
+    base = Path(path)
+    missing = []
+
+    def _present(rel):
+        return os.path.lexists(str(base / rel))
+
+    for tool in ("git", "python3", "node", "npm", "sudo"):
+        if not (_present("usr/bin/" + tool) or _present("bin/" + tool)):
+            missing.append("outil " + tool)
+    core = ("bash", "git", "python3", "nodejs", "npm", "sudo")
+    try:
+        if distro == "alpine":
+            db = (base / "lib/apk/db/installed").read_text(encoding="utf-8", errors="replace")
+            have = set(re.findall(r"^P:(.+)$", db, re.M))
+        elif distro == "debian":
+            db = (base / "var/lib/dpkg/status").read_text(encoding="utf-8", errors="replace")
+            have = set(re.findall(r"^Package: (.+)$", db, re.M))
+        else:
+            have = set(core)
+    except OSError:
+        have = set()
+    for pkg in core:
+        if pkg not in have:
+            missing.append("paquet " + pkg)
+    try:
+        hostname = (base / "etc/hostname").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        hostname = ""
+    if hostname != "nemesis":
+        missing.append("hostname")
+    try:
+        passwd = (base / "etc/passwd").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        passwd = ""
+    if not any(line.startswith("nemesis:") for line in passwd.splitlines()):
+        missing.append("compte nemesis")
+    try:
+        sudoers = (base / "etc/sudoers.d/90-nemesis").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        sudoers = ""
+    if "nemesis ALL=" not in sudoers:
+        missing.append("sudoers nemesis")
+    return missing
+
+
 def _resumable_root(path):
     # A guest absolute symlink is NOT a path on Android (/bin/sh -> /bin/busybox on Alpine).
     from collections import deque
@@ -451,7 +510,9 @@ def _seed_guest_ca_bundle(guest):
     target = Path(guest) / "etc" / "ssl" / "certs" / "ca-certificates.crt"
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
-        raise RuntimeError("Chemin inattendu dans le magasin de certificats du rootfs.")
+        # Certains rootfs livrent le bundle en symlink : on le remplace par
+        # le fichier de l'app (le rootfs extrait appartient à l'app).
+        target.unlink()
     target.write_bytes(bundle)
     return len(bundle)
 
@@ -639,6 +700,9 @@ def _run_guest(guest, command, timeout=1800, label="guest", libs=None, tmp=None,
         output = (exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
         output += "\n[ délai dépassé après %s s ]" % timeout
         code = -1
+    except OSError as exc:
+        output = str(exc)
+        code = 127
     _append_log(distro, label, "$ %s\n%s" % (command[:400], output))
     return code, output
 
@@ -821,7 +885,10 @@ def _bootstrap_tools(distro, guest, progress=None):
         raise ValueError("Distribution non prise en charge")
     # The app's current Mozilla CA set is newer than some architecture-specific
     # minirootfs bundles; seed it before apk/apt makes its first HTTPS request.
-    _seed_guest_ca_bundle(guest)
+    try:
+        _seed_guest_ca_bundle(guest)
+    except Exception as exc:  # best-effort: le miroir Alpine est en HTTP local
+        _append_log(distro, "ca-bundle", "AVERTISSEMENT: seed CA ignoré: " + str(exc)[:200])
     if distro == "debian":
         _prime_debian_mirror_hosts(guest)
         # Host-side: make sure dpkg's status database is writable by the app
@@ -843,6 +910,14 @@ def _bootstrap_tools(distro, guest, progress=None):
                     except OSError:
                         try: shutil.copyfile(_status, _status_old)
                         except OSError: pass
+    # Rootfs déjà complètement équipé (ex. reprise après un crash de
+    # vérification guest lors d'un essai précédent) : les preuves hôte
+    # suffisent, aucune commande guest n'est relancée.
+    if not _host_toolchain_proofs(guest, distro):
+        _append_log(distro, "verify-host",
+                    "rootfs déjà complet (preuves hôte présentes); aucune commande guest relancée")
+        if progress: progress("verify",96,"Outils, hostname nemesis et accès sudo déjà présents (preuves hôte).")
+        return
     if progress: progress("packages",76,"Installation des paquets et configuration de l’utilisateur nemesis…")
     args = _guest_args(guest,command,libs,link2symlink=(distro=='debian'))
     import contextlib
@@ -877,9 +952,21 @@ def _bootstrap_tools(distro, guest, progress=None):
                 failed_code = 124
                 partial = exc.stdout or b""
                 output = (partial.decode('utf-8', 'replace') if isinstance(partial, bytes) else str(partial)) + "\n[délai dépassé après 1800 s]"
+            except OSError as exc:
+                completed = None
+                failed_code = 127
+                output = str(exc)
             if repo:output=re.sub(r'http://127\.0\.0\.1:[0-9]+/[a-f0-9]{32}/','[relais Alpine local]/',output)
             log_path = _append_log(distro, 'packages-%d' % attempt, output)
             if failed_code==0: break
+            if not _host_toolchain_proofs(guest,distro):
+                # La commande paquets a pu mourir (139) APRÈS avoir tout
+                # installé (ex. dernier rm/visudo) : les fichiers présents
+                # dans le rootfs font foi, l'essai réussit.
+                _append_log(distro, 'packages-%d' % attempt,
+                            "AVERTISSEMENT: code %d mais preuves hôte complètes; succès accepté" % failed_code)
+                failed_code = 0
+                break
             if attempt<3 and progress: progress('packages',76,'Echec de la tentative %d (code %d) ; nouvel essai\u2026' % (attempt,failed_code))
     _append_log(distro, 'packages', output)
     if failed_code != 0:
@@ -900,61 +987,76 @@ def _bootstrap_tools(distro, guest, progress=None):
             partial = exc.stdout or b""
             text = partial.decode("utf-8", "replace") if isinstance(partial, bytes) else str(partial)
             return 124, text + "\n[délai de vérification dépassé]"
+        except Exception as exc:  # OSError d'exec, PRoot mort subitement, etc.
+            return 127, str(exc)
 
-    # Required proofs (tools present, hostname, nemesis account). Each check
-    # is isolated and accepted on its OUTPUT, not only its exit code: on a
-    # real ARM32 device, guest processes sometimes segfault (139) AFTER
-    # printing their expected output (observed for sudo, then for guest
-    # python3 during post-install verification). An exit-code-only gate
-    # fails complete installations for a post-output crash. Retry each
-    # proof a few times; fail only when the proof never appears.
-    # `command -v` only locates binaries (it does not execute python3/node),
-    # so interpreter startup segfaults cannot fail these proofs.
-    def _require_proof(label, command, predicate, attempts=3):
-        code, out = 1, ""
-        for _attempt in range(attempts):
-            code, out = _verify_run(command)
-            if predicate(out):
-                _append_log(distro, "verify-" + label,
-                            "preuve par la sortie (code=%d)\n%s" % (code, out))
-                return
-        _append_log(distro, "verify-" + label,
-                    "preuve absente apr\u00e8s %d tentatives (code=%d)\n%s" % (attempts, code, out))
-        raise RuntimeError("V\u00e9rification post-installation (%s) \u00e9chou\u00e9e (code %d):\n%s" %
-                           (label, code, out[-2500:]))
-
-    def _tools_present(out):
-        lines = [line.strip() for line in out.splitlines()]
-        return all(any(line.endswith("/" + tool) for line in lines)
-                   for tool in ("git", "python3", "node", "npm", "sudo"))
-
-    _require_proof("outils", "command -v git python3 node npm sudo", _tools_present)
-    _require_proof("hostname", "cat /etc/hostname",
-                   lambda out: any(line.strip() == "nemesis" for line in out.splitlines()))
-    _require_proof("compte nemesis", "id nemesis",
-                   lambda out: "uid=" in out and "nemesis" in out)
-
-    # Sudo functional check, isolated and retried. Observed on a real ARM32
-    # device (install-alpine.log): sudo DID work and print "root", then an
-    # ancillary su/sudo process segfaulted during cleanup (exit 139) and the
-    # old single-shot verify failed the whole install. Accept success on
-    # exit 0 OR on the expected user-name output even if the process then
-    # died abnormally; only fail when sudo never proves it worked.
+    # Preuves requises post-installation.
+    #
+    # Ordre volontairement inversé par rapport aux versions précédentes :
+    # on croit d'abord le SYSTÈME DE FICHIERS du rootfs extrait (preuves
+    # hôte, aucune exécution guest). Sur l'ARM32 réel, les processus
+    # guest segfaultent sous PRoot alors que tout est installé ; ces
+    # preuves ne peuvent pas segfault. Les contrôles d'exécution guest
+    # ne servent plus que de repli si les fichiers ne prouvent pas tout
+    # (et, dans ce repli, ils sont acceptés sur leur sortie même si le
+    # processus meurt ensuite en 139).
+    missing_host = _host_toolchain_proofs(guest, distro)
+    _append_log(distro, "verify-host",
+                "preuves hôte manquantes: %s" % (", ".join(missing_host) or "aucune"))
     sudo_command = "printf 'nemesis123\\n' | su -s /bin/sh -c 'sudo -S -p NEMESIS_PROMPT id -un' nemesis"
     def _sudo_ok(code, out):
         return code == 0 or any(line.strip() == "root" for line in out.splitlines())
-    sudo_code, sudo_output = 1, ""
-    for _attempt in range(3):
-        sudo_code, sudo_output = _verify_run(sudo_command)
-        if _sudo_ok(sudo_code, sudo_output): break
-    _append_log(distro, "verify-sudo", sudo_output)
-    if not _sudo_ok(sudo_code, sudo_output):
-        raise RuntimeError("Vérification post-installation (sudo nemesis) échouée (code %d):\n%s" %
-                           (sudo_code, sudo_output[-2500:]))
-    if sudo_code != 0:
+    if missing_host:
+        def _tools_present(out):
+            lines = [line.strip() for line in out.splitlines()]
+            return all(any(line.endswith("/" + tool) for line in lines)
+                       for tool in ("git", "python3", "node", "npm", "sudo"))
+
+        guest_missing = []
+        last = [1, ""]
+
+        def _guest_proof(label, command, predicate, attempts=3):
+            code, out = 1, ""
+            for _attempt in range(attempts):
+                code, out = _verify_run(command)
+                if predicate(out):
+                    _append_log(distro, "verify-" + label,
+                                "preuve guest par la sortie (code=%d)\n%s" % (code, out))
+                    return
+            guest_missing.append(label)
+            last[0], last[1] = code, out
+            _append_log(distro, "verify-" + label,
+                        "preuve guest absente (code=%d)\n%s" % (code, out))
+
+        _guest_proof("outils", "command -v git python3 node npm sudo", _tools_present)
+        _guest_proof("hostname", "cat /etc/hostname",
+                     lambda out: any(line.strip() == "nemesis" for line in out.splitlines()))
+        _guest_proof("compte nemesis", "id nemesis",
+                     lambda out: "uid=" in out and "nemesis" in out)
+        sudo_code, sudo_output = 1, ""
+        for _attempt in range(3):
+            sudo_code, sudo_output = _verify_run(sudo_command)
+            if _sudo_ok(sudo_code, sudo_output): break
+        _append_log(distro, "verify-sudo", sudo_output)
+        if _sudo_ok(sudo_code, sudo_output):
+            if sudo_code != 0:
+                _append_log(distro, "verify-sudo",
+                            "AVERTISSEMENT: sudo a produit la sortie attendue (root) mais le processus "
+                            "s'est terminé anormalement (code %d) ; succès accepté." % sudo_code)
+        else:
+            guest_missing.append("sudo nemesis")
+            last[0], last[1] = sudo_code, sudo_output
+        if guest_missing:
+            raise RuntimeError(
+                "Vérification post-installation (sudo nemesis) échouée (code %d): aucune preuve complète.\n"
+                "Preuves hôte manquantes: %s\nPreuves guest manquantes: %s\n%s" %
+                (last[0], ", ".join(missing_host), ", ".join(guest_missing), last[1][-2000:]))
+    else:
+        # Preuves hôte complètes : l'exécution sudo guest devient un simple
+        # diagnostic journalisé, jamais bloquant.
+        _sudo_code, _sudo_out = _verify_run(sudo_command)
         _append_log(distro, "verify-sudo",
-                    "AVERTISSEMENT: sudo a produit la sortie attendue (root) mais le processus "
-                    "s'est terminé anormalement (code %d) ; succès accepté." % sudo_code)
+                    "consultatif (code=%d)\n%s" % (_sudo_code, _sudo_out))
 
     # Advisory ARM32 interpreter proof (Alpine only): log whether guest
     # python3/node execute under PRoot, but NEVER fail the install on it.
@@ -990,7 +1092,7 @@ def install(distro):
             _set_install_progress(distro,"packages",72,"Mise à niveau des outils et configuration de nemesis…")
             with _ROOTFS_LOCK:
                 if not _toolchain_ready(target):
-                    if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a' and (target/'.nemesis-toolchain-v3').is_file():
+                    if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a' and (target/'.nemesis-toolchain-v3').is_file() and not _host_toolchain_proofs(target,distro):
                         # Upgrade a beta.17 volume in place, offline. No apk install, identity reset or deletion.
                         # Advisory only (see _bootstrap_tools): guest python/node may
                         # segfault under PRoot on some ARM32 devices; that must not

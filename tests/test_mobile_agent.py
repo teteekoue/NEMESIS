@@ -3,6 +3,30 @@ from pathlib import Path
 from unittest.mock import patch, Mock
 import mobile_agent as m
 
+def _seed_complete_guest(guest, distro="alpine"):
+    """Rootfs factice complet du point de vue des preuves hôte (fichiers)."""
+    (guest/"usr/bin").mkdir(parents=True, exist_ok=True)
+    for tool in ("git","python3","node","npm","sudo","bash"):
+        (guest/"usr/bin"/tool).write_bytes(b"x")
+    (guest/"bin").mkdir(parents=True, exist_ok=True)
+    (guest/"bin/sh").write_bytes(b"x")
+    (guest/"etc").mkdir(parents=True, exist_ok=True)
+    (guest/"etc/hostname").write_text("nemesis\n")
+    (guest/"etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\nnemesis:x:1000:1000::/home/nemesis:/bin/sh\n")
+    (guest/"etc/sudoers.d").mkdir(parents=True, exist_ok=True)
+    (guest/"etc/sudoers.d/90-nemesis").write_text("nemesis ALL=(ALL:ALL) ALL\n")
+    core=("bash","git","python3","nodejs","npm","sudo")
+    if distro=="alpine":
+        db=guest/"lib/apk/db/installed"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.write_text("".join("P:%s\n\n"%name for name in core))
+    else:
+        db=guest/"var/lib/dpkg/status"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.write_text("".join("Package: %s\n\n"%name for name in core))
+    (guest/"home/nemesis").mkdir(parents=True, exist_ok=True)
+
+
 class MobileTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); m.configure(self.temp.name)
@@ -738,6 +762,95 @@ class MobileTests(unittest.TestCase):
                  patch.object(runtime.subprocess,'run',side_effect=run):
                 runtime._bootstrap_tools('alpine',guest,None)  # must not raise
             self.assertEqual(len(calls),5)  # paquets + 3 preuves requises + sudo
+
+    def test_host_toolchain_proofs_read_rootfs_without_guest_execution(self):
+        """Preuves hôte : lecture du rootfs seul, symlinks absolus non résolus."""
+        import tempfile
+        import proot_runtime as runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            guest=Path(tmp)/"guest"; guest.mkdir()
+            missing=runtime._host_toolchain_proofs(guest,"alpine")
+            self.assertIn("outil git",missing)
+            self.assertIn("hostname",missing)
+            self.assertIn("compte nemesis",missing)
+            _seed_complete_guest(guest,"alpine")
+            self.assertEqual(runtime._host_toolchain_proofs(guest,"alpine"),[])
+            # Un symlink guest /usr/bin/python3 -> cible absolue inexistante
+            # sur l'hôte ne doit pas invalider la preuve (lstat, pas resolve).
+            link=guest/"usr/bin/python3"; link.unlink(); link.symlink_to("/bin/busybox-inexistant-sur-hote")
+            self.assertEqual(runtime._host_toolchain_proofs(guest,"alpine"),[])
+
+    def test_proot_skips_guest_commands_when_host_proofs_complete(self):
+        """Rootfs déjà complet : reprise sans AUCUNE commande guest.
+
+        C'est le chemin de réessai après un crash de vérification : même
+        si PRoot segfault à chaque exécution, l'installation aboutit.
+        """
+        import tempfile, subprocess
+        import proot_runtime as runtime
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); files=root/'files'; native=root/'native'; guest=root/'guest'
+            guest.mkdir(); native.mkdir()
+            for name in ('libproot.so','libproot-loader.so','libtalloc.so','libandroid-shmem.so'):
+                (native/name).write_bytes(b'x')
+            _seed_complete_guest(guest,"alpine")
+            calls=[]
+            def run(args,**kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args,139,b'Segmentation fault')
+            with patch.object(runtime,'_FILES_DIR',str(files)), \
+                 patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
+                 patch.object(runtime,'_DNS_SERVERS',''), \
+                 patch.object(runtime.subprocess,'run',side_effect=run):
+                runtime._bootstrap_tools('alpine',guest,None)  # must not raise
+            self.assertEqual(calls,[])
+
+    def test_proot_package_segfault_accepted_when_host_proofs_become_complete(self):
+        """Commande paquets en 139 APRÈS installation complète : acceptée.
+
+        Les fichiers présents dans le rootfs font foi ; seule une preuve
+        réellement absente (hôte ET guest) fait échouer l'installation.
+        """
+        import tempfile, subprocess
+        import proot_runtime as runtime
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); files=root/'files'; native=root/'native'; guest=root/'guest'
+            (guest/'etc').mkdir(parents=True); native.mkdir()
+            for name in ('libproot.so','libproot-loader.so','libtalloc.so','libandroid-shmem.so'):
+                (native/name).write_bytes(b'x')
+            calls=[]
+            def run(args,**kwargs):
+                calls.append(args)
+                if len(calls)==1:
+                    _seed_complete_guest(guest,"alpine")
+                    return subprocess.CompletedProcess(args,139,b'index: 100% (done)\nSegmentation fault')
+                return subprocess.CompletedProcess(args,139,b'Segmentation fault')
+            with patch.object(runtime,'_FILES_DIR',str(files)), \
+                 patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
+                 patch.object(runtime,'_DNS_SERVERS',''), \
+                 patch.object(runtime.subprocess,'run',side_effect=run):
+                runtime._bootstrap_tools('alpine',guest,None)  # must not raise
+            # paquets (139 accepté sur preuves hôte) + sudo consultatif
+            self.assertEqual(len(calls),2)
+
+    def test_proot_run_guest_swallows_oserror(self):
+        """OSError d'exec PRoot : (127, message), jamais d'exception propagée."""
+        import tempfile, subprocess
+        import proot_runtime as runtime
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); files=root/'files'; native=root/'native'; guest=root/'guest'
+            guest.mkdir(); native.mkdir()
+            for name in ('libproot.so','libproot-loader.so','libtalloc.so','libandroid-shmem.so'):
+                (native/name).write_bytes(b'x')
+            with patch.object(runtime,'_FILES_DIR',str(files)), \
+                 patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
+                 patch.object(runtime.subprocess,'run',side_effect=OSError("exec format error")):
+                code,out=runtime._run_guest(guest,"true",timeout=10,label="x",distro="alpine")
+            self.assertEqual(code,127)
+            self.assertIn("exec format error",out)
 
     def test_proot_seeds_current_app_ca_bundle_into_guest(self):
         import tempfile
