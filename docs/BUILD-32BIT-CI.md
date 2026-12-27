@@ -100,6 +100,31 @@ base64 -w0 nemesis-ci.jks   # -> secret NEMESIS_KEYSTORE_BASE64
 
 Ne jamais committer un keystore ni ses mots de passe dans Git.
 
+### Clé persistante (à créer une seule fois par le propriétaire)
+
+Le dépôt contient un assistant de création unique :
+
+```bash
+bash scripts/ci/create-signing-key.sh
+```
+
+À lancer depuis une machine de confiance ou un Codespace authentifié avec
+`gh` : il génère un keystore hors dépôt, enregistre les quatre secrets
+Actions ci-dessus et affiche le mot de passe uniquement dans le terminal
+local pour sauvegarde immédiate. Le keystore et le mot de passe doivent
+être sauvegardés hors Git (gestionnaire de mots de passe / support hors
+ligne) : sans eux, les futurs APK ne pourront plus s'installer par-dessus
+ceux signés avec cette clé.
+
+À la date du 2026-12-27, l'environnement CI/sandbox ne dispose pas de la
+permission d'écriture sur les secrets du dépôt (HTTP 403 sur l'API Actions
+secrets) : la création effective reste donc une action manuelle du
+propriétaire via le script ci-dessus. Tant que les secrets ne sont pas
+présents, le workflow retombe sur une clé éphémère propre à chaque run.
+Le premier build signé avec la clé persistante ne pourra pas s'installer
+par-dessus un build éphémère précédent : une désinstallation de l'ancien
+APK de test sera nécessaire (sans supprimer `/sdcard/Nemesis`).
+
 ## Validation du 2026-12-25 (run 51704886726, commit fcbaeed)
 
 Job émulateur x86_64 API 29 (AVD pixel_4, 4096 Mo), APK **x86** 32-bit :

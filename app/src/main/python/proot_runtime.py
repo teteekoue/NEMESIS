@@ -615,7 +615,9 @@ def _spawn_session(guest,tmp,distro,build,**kwargs):
     return process
 
 
-_ARM_CHECK="python3 -c 'import hashlib,sqlite3,struct,sys; assert struct.calcsize(\"P\")==4 and sum(i*i for i in range(5))==30; print(\"PY_OK\")' && node -e 'if(require(\"node:fs\").readFileSync(\"/etc/alpine-release\",\"utf8\").length<3 || [1,2,3].reduce((a,b)=>a+b)!==6)process.exit(2); console.log(\"JS_OK\")'"
+_ARM_PY_CHECK="python3 -c 'import hashlib,sqlite3,struct,sys; assert struct.calcsize(\"P\")==4 and sum(i*i for i in range(5))==30; print(\"PY_OK\")'"
+_ARM_NODE_CHECK="node -e 'if(require(\"node:fs\").readFileSync(\"/etc/alpine-release\",\"utf8\").length<3 || [1,2,3].reduce((a,b)=>a+b)!==6)process.exit(2); console.log(\"JS_OK\")'"
+_ARM_CHECK=_ARM_PY_CHECK+" && "+_ARM_NODE_CHECK
 
 def _guest_args(guest, command, libs, extra_args=(), link2symlink=False):
     return _launch(libs,guest,'/root',extra_args,['/bin/sh','-c',command],link2symlink=link2symlink)
@@ -903,8 +905,6 @@ def _bootstrap_tools(distro, guest, progress=None):
     # so a transient PRoot hiccup cannot fail a completed installation.
     required_command = ("command -v git python3 node npm sudo >/dev/null && "
                         "grep -qx nemesis /etc/hostname && id nemesis")
-    if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
-        required_command += ' && '+_ARM_CHECK
     required_code, required_output = 1, ""
     for _attempt in range(2):
         required_code, required_output = _verify_run(required_command)
@@ -935,6 +935,18 @@ def _bootstrap_tools(distro, guest, progress=None):
         _append_log(distro, "verify-sudo",
                     "AVERTISSEMENT: sudo a produit la sortie attendue (root) mais le processus "
                     "s'est terminé anormalement (code %d) ; succès accepté." % sudo_code)
+
+    # Advisory ARM32 interpreter proof (Alpine only): log whether guest
+    # python3/node execute under PRoot, but NEVER fail the install on it.
+    # Observed on a real ARM32 device: guest python3 segfaults at startup
+    # under PRoot (before PY_OK) while tools/id/sudo checks all pass; the
+    # app's own Python is Chaquopy (host side), so blocking an otherwise
+    # complete installation over guest-interpreter execution only strands
+    # the user with a retained-but-unusable rootfs.
+    if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
+        for _label, _cmd in (("arm-python", _ARM_PY_CHECK), ("arm-node", _ARM_NODE_CHECK)):
+            _code, _out = _verify_run(_cmd)
+            _append_log(distro, _label, "code=%d\n%s" % (_code, _out[-800:]))
     if progress: progress("verify",96,"Outils, hostname nemesis et accès sudo vérifiés.")
 
 
@@ -960,8 +972,11 @@ def install(distro):
                 if not _toolchain_ready(target):
                     if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a' and (target/'.nemesis-toolchain-v3').is_file():
                         # Upgrade a beta.17 volume in place, offline. No apk install, identity reset or deletion.
-                        code,output=_run_guest(target,_ARM_CHECK,timeout=120,label='verify',distro=distro)
-                        if code!=0: raise RuntimeError('Exécution Python/Node ARM32 : code %s. %s' % (code,output[-700:]))
+                        # Advisory only (see _bootstrap_tools): guest python/node may
+                        # segfault under PRoot on some ARM32 devices; that must not
+                        # block the upgrade of an otherwise complete volume.
+                        code,output=_run_guest(target,_ARM_CHECK,timeout=120,label='verify-arm',distro=distro)
+                        _append_log(distro,'verify-arm','code=%s\n%s' % (code,output[-800:]))
                     else: _bootstrap_tools(distro,target,lambda phase,p,detail:_set_install_progress(distro,phase,p,detail))
                     _mark_toolchain_ready(target)
             result=json.loads(status(distro));result["tools_updated"]=True

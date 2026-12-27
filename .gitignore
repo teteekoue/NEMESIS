@@ -17,3 +17,8 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+
+# Signing keys — NEVER commit private keys
+*.jks
+*.keystore
+*.p12

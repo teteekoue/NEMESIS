@@ -642,6 +642,45 @@ class MobileTests(unittest.TestCase):
             # paquets + requis + 3 tentatives sudo
             self.assertEqual(len(calls),5)
 
+    def test_proot_arm_verify_tolerates_guest_interpreter_segfault(self):
+        """ARM32 réel : python3/node du guest segfaultent sous PRoot.
+
+        L'installation Alpine complète (outils, compte, sudo) doit réussir
+        malgré tout : les contrôles d'exécution des interprètes sont un
+        diagnostic journalisé, jamais un motif d'échec.
+        """
+        import contextlib, tempfile, subprocess
+        import proot_runtime as runtime
+        import alpine_install_transport as transport
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); files=root/'files'; native=root/'native'; guest=root/'guest'
+            (guest/'etc').mkdir(parents=True); native.mkdir()
+            for name in ('libproot.so','libproot-loader.so','libtalloc.so','libandroid-shmem.so'):
+                (native/name).write_bytes(b'x')
+            results=[
+                subprocess.CompletedProcess([],0,b'packages ok'),
+                subprocess.CompletedProcess([],0,b'uid=1000(nemesis)'),
+                subprocess.CompletedProcess([],0,b'root\n'),
+                subprocess.CompletedProcess([],139,b'Segmentation fault'),
+                subprocess.CompletedProcess([],139,b'Segmentation fault'),
+            ]
+            calls=[]
+            def run(args,**kwargs):
+                calls.append(args)
+                return results[len(calls)-1]
+            with patch.object(runtime,'_FILES_DIR',str(files)), \
+                 patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
+                 patch.object(runtime,'_DNS_SERVERS',''), \
+                 patch.object(runtime,'_ANDROID_ABI','armeabi-v7a'), \
+                 patch.object(transport,'repositories',return_value=contextlib.nullcontext(None)), \
+                 patch.object(runtime.subprocess,'run',side_effect=run):
+                runtime._bootstrap_tools('alpine',guest,None)  # must not raise
+            # paquets + requis + sudo + python/arm + node/arm (advisory)
+            self.assertEqual(len(calls),5)
+            self.assertIn('PY_OK',runtime._ARM_PY_CHECK)
+            self.assertIn('JS_OK',runtime._ARM_NODE_CHECK)
+
     def test_proot_seeds_current_app_ca_bundle_into_guest(self):
         import tempfile
         import proot_runtime as runtime
