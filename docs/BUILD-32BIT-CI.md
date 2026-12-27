@@ -125,6 +125,27 @@ Le premier build signé avec la clé persistante ne pourra pas s'installer
 par-dessus un build éphémère précédent : une désinstallation de l'ancien
 APK de test sera nécessaire (sans supprimer `/sdcard/Nemesis`).
 
+## Validation du 2026-12-27 (run 52110877764, commit cf9b477, beta.20/code 25)
+
+CI complète verte : host checks, build `armeabi-v7a`, build `x86` et
+émulateur x86 (Alpine + Debian) en succès. Artefacts du run :
+`nemesis-32bit-x86` (id 17976887680) et `nemesis-32bit-armeabi-v7a`
+(id 17976493076). Aucune GitHub release créée.
+
+Correctif beta.20 : sur ARM32 réel, l'installation Alpine pouvait échouer
+(code 139) à la vérification post-installation parce que le `python3` du
+guest segfaultait sous PRoot alors que paquets, hostname, compte
+`nemesis` et sudo passaient. Les contrôles d'exécution guest
+python/node sont désormais consultatifs (journalisés `arm-python` /
+`arm-node`, jamais bloquants), y compris sur le chemin de mise à jour de
+volume existant. Test de régression ajouté. Le retest physique ARM32
+reste nécessaire pour confirmer sur l'appareil de l'utilisateur.
+
+Signature : les secrets Actions persistants n'étaient toujours pas
+enregistrés à ce stade (permission API refusée au sandbox, HTTP 403) ;
+suivre la procédure `scripts/ci/create-signing-key.sh` ci-dessus puis
+relancer un build. D'ici là, le workflow utilise une clé éphémère par run.
+
 ## Validation du 2026-12-25 (run 51704886726, commit fcbaeed)
 
 Job émulateur x86_64 API 29 (AVD pixel_4, 4096 Mo), APK **x86** 32-bit :
