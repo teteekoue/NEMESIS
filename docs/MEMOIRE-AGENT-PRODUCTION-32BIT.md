@@ -1,10 +1,17 @@
-# Mémoire d'agent — Production des binaires 32-bit (armeabi-v7a + x86)
+# Mémoire d'agent — Production des binaires 32-bit (armeabi-v7a ; x86 gelé)
 
 > Objet : reproduire en quelques minutes des APK 32-bit dont Alpine et
 > Debian s'installent sans erreur, sans repasser par les jours de
 > diagnostic déjà dépensés. Contexte validé le **2026-12-25** : run CI
 > `51830875623` vert (émulateur), puis **confirmé par l'utilisateur sur
 > appareils réels x86 ET ARM32** : les deux versions fonctionnent.
+> **Mise à jour 2026-12-27** : le crash post-installation ARM32, revenu
+> avec la beta.19 (merge `main`), est **définitivement corrigé en
+> beta.22 (run `52116633408`) et confirmé fonctionnel par l'utilisateur
+> sur l'appareil ARM32 réel** (installation Alpine OK). Voir ligne 8 du
+> tableau §2 : ne plus jamais faire dépendre la fin d'installation d'une
+> exécution guest. Le pipeline CI ne construit plus que l'armeabi-v7a
+> (x86 gelé/stable depuis la beta.21).
 >
 > Voir aussi `docs/BUILD-32BIT-CI.md` (workflow détaillé) et les règles
 > du dépôt dans `AGENTS.md` (aucun secret/token dans Git, ne jamais
@@ -15,15 +22,16 @@
 1. **Ne pas fabriquer d'APK en local ni d'embarqué.** Les environnements
    se téléchargent *après* l'installation de l'APK (méthode historique,
    aucun rootfs dans l'APK). Deux APK séparés, un seul ABI chacun :
-   `NEMESIS-v0.1.0-beta.18-32bit-armeabi-v7a.apk` et
-   `...-x86.apk` (versionCode 23, beta.18, minSdk 26).
+   L'APK livré est l'armeabi-v7a seul (le x86 est gelé depuis la
+   beta.21 ; son dernier build est celui du run `52110877764`).
 2. **Utiliser le workflow existant** `.github/workflows/build-32bit-apks.yml`.
    Un push sur `arena/**` le déclenche (le `workflow_dispatch` ne marche
    que depuis la branche par défaut). Jobs : `verify-host`
-   (`scripts/ci/verify_rootfs.py` + tests Python) → `build` ×2 ABI
-   (`-PnemesisAbis=<abi> :app:assembleRelease` + androidTest,
-   `scripts/ci/verify_apk.py`) → `emulator-x86` (API 29 `google_apis`
-   x86_64, AVD `pixel_4`, `-memory 4096`).
+   (`scripts/ci/verify_rootfs.py` + tests Python) → `build` armeabi-v7a
+   uniquement (`-PnemesisAbis=armeabi-v7a :app:assembleRelease` +
+   androidTest, `scripts/ci/verify_apk.py`). Le leg x86 et le job
+   `emulator-x86` ont été **retirés en beta.21** (x86 stable, on ne le
+   reconstruit plus ; les restaurer depuis l'historique Git si besoin).
 3. **Lire les commentaires de commit du run** : c'est la seule source de
    vérité accessible hors CI (les logs/téléchargements d'artefacts
    échouent depuis le sandbox). Ordre attendu : precheck → Alpine →
@@ -53,9 +61,10 @@ Prérequis CI déjà dans le workflow (ne pas retirer) : Java 21,
 | 2 | Debian : `dpkg: error creating new backup file '/var/lib/dpkg/status-old': Permission denied`, puis apt refuse tout (« dpkg was interrupted ») | `linkat()` échoue en `EACCES` sous PRoot (i686) alors que touch/cp/mv/O_EXCL passent ; dpkg crée son backup par hardlink | PRoot **`--link2symlink`** (traduit link→symlink) pour **Debian uniquement** : bootstrap, `_run_guest`, exécution, terminal, preview (`_launch(..., link2symlink=...)`). + `dpkg --configure -a` encadrant l'installation pour résorber les transactions interrompues |
 | 3 | Debian : `visudo` — `/etc/sudoers.d/README: bad permissions, should be mode 0440` | Les fichiers installés par dpkg sous PRoot héritent de l'umask Android (077) | `chmod 0440 /etc/sudoers /etc/sudoers.d/*` dans l'étape identité (commune Alpine+Debian) avant `visudo -c` |
 | 4 | Debian installée mais l'app la croit « jamais prête » (échec sans message) | `_mark_toolchain_ready` réécrivait le marqueur avec `split()[0]` : version `13 (Trixie)` tronquée en `13`, `_is_ready` ne matchait plus jamais | Extraire la version par `rsplit(None, 1)` (la taille est le *dernier* token) + tolérer les marqueurs déjà corrompus dans `_is_ready`/`_installed_size_cached` (`_marker_matches`). **Leçon : une version peut contenir des espaces.** |
-| 5 | ARM32 réel : « Vérification post-installation échouée (code 139) », segfault *après* un `sudo` fonctionnel (`root` imprimé) | Un processus auxiliaire su/sudo meurt (signal 11) pendant le cleanup ; l'ancien verify mono-tentative faisait échouer toute l'installation | Verify **scindé** : requis (outils/hostname/compte, 2 essais) + sudo isolé (3 essais, succès accepté si la sortie contient `root` même si exit ≠ 0) ; les timeouts suivent la même boucle de retry (code 124) |
+| 5 | ARM32 réel : « Vérification post-installation échouée (code 139) », segfault *après* un `sudo` fonctionnel (`root` imprimé) | Un processus auxiliaire su/sudo meurt (signal 11) pendant le cleanup ; l'ancien verify mono-tentative faisait échouer toute l'installation | Verify **scindé** : requis (outils/hostname/compte, 2 essais) + sudo isolé (3 essais, succès accepté si la sortie contient `root` même si exit ≠ 0) ; les timeouts suivent la même boucle de retry (code 124). **Historique** : cette ligne ne couvre que sudo — la correction définitive et complète est la ligne 8 (beta.22, preuves hôte) |
 | 6 | x86 réel : `[Errno 38] Function not implemented` à l'activation du rootfs Alpine | `renameat2(RENAME_NOREPLACE)` absent (noyau < 3.15) ou bloqué par le seccomp Android | Repli dans `_activate_rootfs` : rename simple **gardé** (double vérification cible absente, jamais d'écrasement) sur ENOSYS/EINVAL/EOPNOTSUPP ou wrapper absent ; le staging est conservé → la reprise ne retélécharge pas |
 | 7 | APK x86 « ne s'installe pas » sur l'appareil | Signature éphémère du run ≠ clé de la beta.17.1 déjà installée (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`), pas un problème d'ABI | Désinstaller l'ancien build avant (ou définir les secrets keystore du dépôt). Ne pas conclure « ABI incompatible » sans le message d'installation exact |
+| 8 | **ARM32 réel (beta.19→beta.22) : crash persistant « Vérification post-installation échouée (code 139) » alors que tout est installé** (paquets, hostname, compte, sudo OK ; `python3`/`node` guest segfaultent sous PRoot, avant ou après sortie) | **Cause définitive** : sur cet appareil, les processus guest meurent sous PRoot de façon imprévisible (avant de produire leur sortie, ou après). Tout gate fondé sur une **exécution guest** (code retour, ou même sortie produite) peut donc échouer sur une installation réussie. Les tentatives beta.20 (check python/node consultatif mais requis toujours guest) et beta.21 (preuves par la sortie guest + refresh Chaquopy) étaient **insuffisantes** ; l'hypothèse « copie Chaquopy périmée » est **fausse** (l'importer supprime l'arbre AssetFinder quand le ZIP de l'APK change) | **Preuves hôte = système de fichiers** (`_host_toolchain_proofs` dans `proot_runtime.py`) : présence lstat des binaires, base paquets apk/dpkg, `/etc/hostname`, entrée `nemesis` dans `/etc/passwd`, sudoers.d — testées **sans exécuter le guest**. Rootfs complet → aucune commande guest relancée ; commande paquets morte (139/timeout/OSError) après le travail → acceptée si preuves complètes ; contrôles guest en repli seulement. `_run_guest`/`_verify_run` encapsulent `OSError` en (127, msg). **Validé sur ARM32 réel par l'utilisateur (beta.22, run `52116633408`). Ne pas revenir aux gates guest.** |
 
 ## 3. Pièges CI / émulateur (déjà résolus — ne pas revenir en arrière)
 
@@ -95,8 +104,12 @@ Prérequis CI déjà dans le workflow (ne pas retirer) : Java 21,
 - Toute nouvelle étape d'installation doit être **idempotente et
   reprenable** : rootfs conservé en cas d'échec, reprise au stade
   paquets sans retélécharger l'archive.
-- Toute vérification ajoutée doit **réessayer** et tolérer un crash
-  *après* production de la sortie attendue, plutôt que de condamner une
-  installation réussie.
+- **La fin d'installation ne doit jamais dépendre d'une exécution
+  guest** (ARM32 réel : les processus guest segfaultent sous PRoot avant
+  ou après leur sortie). Gate = preuves système de fichiers du rootfs
+  (`_host_toolchain_proofs`) ; les contrôles guest sont consultatifs ou
+  repli. Toute nouvelle vérification doit réessayer et tolérer un crash
+  après production de la sortie, sans condamner une installation
+  réussie. Correctif de référence : beta.22 (ligne 8).
 - Aucune release GitHub, aucun secret dans le dépôt, aucune donnée de
   l'appareil (`/sdcard/Nemesis`, session DeepSeek) touchée par les tests.

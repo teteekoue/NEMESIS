@@ -152,8 +152,17 @@ guest), zéro appel guest si rootfs complet, 139 paquets accepté,
 OSError PRoot encapsulée, vérifications guest en OSError permanente →
 RuntimeError propre listant les preuves manquantes. Suite
 `test_mobile_agent` : 73 tests, 3 échecs préexistants sans rapport ;
-suites CI 12/12. Reste le retest physique ARM32 (désinstaller l'ancien
-APK de test, signature éphémère ; `/sdcard/Nemesis` intact).
+suites CI 12/12.
+
+**Confirmé fonctionnel par l'utilisateur sur l'appareil ARM32 réel**
+(installation Alpine OK avec la beta.22). Ne pas régresser : ne jamais
+refaire dépendre la fin d'installation d'une exécution guest (les
+approches beta.20/beta.21 — checks guest consultatifs ou preuves par la
+sortie guest — se sont révélées insuffisantes sur cet appareil, où les
+processus guest segfaultent avant/après leur sortie). L'hypothèse
+« copie Python Chaquopy périmée » avancée en beta.21 est abandonnée :
+l'importer Chaquopy supprime l'arbre AssetFinder quand le ZIP de l'APK
+change. Référence définitive : `_host_toolchain_proofs`.
 
 ## Validation du 2026-12-27 (run 52113373613, commit 7c7d56f, beta.21/code 26) — ARM-only
 
