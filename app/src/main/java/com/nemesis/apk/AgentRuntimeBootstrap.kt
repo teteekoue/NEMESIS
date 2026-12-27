@@ -32,9 +32,43 @@ object AgentRuntimeBootstrap {
             .firstOrNull()
             ?: Build.SUPPORTED_ABIS.firstOrNull()
             ?: "arm64-v8a"
+    /**
+     * Recopie les sources Python de l'app (assets chaquopy/app) sur les
+     * fichiers extraits par Chaquopy, puis supprime les __pycache__.
+     * Après une mise à jour de l'APK, l'ancien code extrait pouvait
+     * continuer à être importé (nouvelle version installée mais ancienne
+     * vérification exécutée — observé sur ARM32 réel). Défensif: tout
+     * échec est ignoré et rien n'est touché si Python est déjà démarré.
+     */
+    fun refreshExtractedPythonSources(context:Context){
+        try{
+            if(Python.isStarted()) return
+            val app=context.applicationContext
+            val root="chaquopy/app"
+            val top=app.assets.list(root)
+            if(top.isNullOrEmpty()) return
+            val extracted=File(app.filesDir,"chaquopy/AssetFinder/app")
+            fun walk(assetPath:String,target:File){
+                val children=app.assets.list(assetPath)
+                if(children.isNullOrEmpty()){
+                    target.parentFile?.mkdirs()
+                    app.assets.open(assetPath).use{input->target.outputStream().use{input.copyTo(it)}}
+                }else{
+                    target.mkdirs()
+                    children.forEach{walk("$assetPath/$it",File(target,it))}
+                }
+            }
+            walk(root,extracted)
+            val caches=extracted.walkTopDown().filter{it.isDirectory&&it.name=="__pycache__"}.toList()
+            caches.forEach{it.deleteRecursively()}
+        }catch(_:Throwable){}
+    }
     @Synchronized fun initialize(context:Context, forNemApi:Boolean = InferenceStore.engine(context)==InferenceStore.NEM){
         val app=context.applicationContext
-        if(!Python.isStarted()) Python.start(AndroidPlatform(app))
+        if(!Python.isStarted()){
+            refreshExtractedPythonSources(app)
+            Python.start(AndroidPlatform(app))
+        }
         val module=Python.getInstance().getModule("mobile_agent")
         try { AutomationScheduler.init(app) } catch (_:Throwable) {}
         if(forNemApi) prepareSelectedProvider(app)

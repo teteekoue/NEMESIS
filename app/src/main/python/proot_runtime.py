@@ -901,18 +901,38 @@ def _bootstrap_tools(distro, guest, progress=None):
             text = partial.decode("utf-8", "replace") if isinstance(partial, bytes) else str(partial)
             return 124, text + "\n[délai de vérification dépassé]"
 
-    # Required checks (tools present, hostname, nemesis account): retry once
-    # so a transient PRoot hiccup cannot fail a completed installation.
-    required_command = ("command -v git python3 node npm sudo >/dev/null && "
-                        "grep -qx nemesis /etc/hostname && id nemesis")
-    required_code, required_output = 1, ""
-    for _attempt in range(2):
-        required_code, required_output = _verify_run(required_command)
-        if required_code == 0: break
-    _append_log(distro, "verify", required_output)
-    if required_code != 0:
-        raise RuntimeError("Vérification post-installation (outils/hostname/compte) échouée (code %d):\n%s" %
-                           (required_code, required_output[-2500:]))
+    # Required proofs (tools present, hostname, nemesis account). Each check
+    # is isolated and accepted on its OUTPUT, not only its exit code: on a
+    # real ARM32 device, guest processes sometimes segfault (139) AFTER
+    # printing their expected output (observed for sudo, then for guest
+    # python3 during post-install verification). An exit-code-only gate
+    # fails complete installations for a post-output crash. Retry each
+    # proof a few times; fail only when the proof never appears.
+    # `command -v` only locates binaries (it does not execute python3/node),
+    # so interpreter startup segfaults cannot fail these proofs.
+    def _require_proof(label, command, predicate, attempts=3):
+        code, out = 1, ""
+        for _attempt in range(attempts):
+            code, out = _verify_run(command)
+            if predicate(out):
+                _append_log(distro, "verify-" + label,
+                            "preuve par la sortie (code=%d)\n%s" % (code, out))
+                return
+        _append_log(distro, "verify-" + label,
+                    "preuve absente apr\u00e8s %d tentatives (code=%d)\n%s" % (attempts, code, out))
+        raise RuntimeError("V\u00e9rification post-installation (%s) \u00e9chou\u00e9e (code %d):\n%s" %
+                           (label, code, out[-2500:]))
+
+    def _tools_present(out):
+        lines = [line.strip() for line in out.splitlines()]
+        return all(any(line.endswith("/" + tool) for line in lines)
+                   for tool in ("git", "python3", "node", "npm", "sudo"))
+
+    _require_proof("outils", "command -v git python3 node npm sudo", _tools_present)
+    _require_proof("hostname", "cat /etc/hostname",
+                   lambda out: any(line.strip() == "nemesis" for line in out.splitlines()))
+    _require_proof("compte nemesis", "id nemesis",
+                   lambda out: "uid=" in out and "nemesis" in out)
 
     # Sudo functional check, isolated and retried. Observed on a real ARM32
     # device (install-alpine.log): sudo DID work and print "root", then an

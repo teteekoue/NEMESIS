@@ -559,6 +559,15 @@ class MobileTests(unittest.TestCase):
                 calls=[]; phases=[]
                 def run(args,**kwargs):
                     calls.append(args)
+                    cmd=args[-1] if args else ''
+                    if cmd.startswith('command -v git'):
+                        return subprocess.CompletedProcess(args,0,b'/usr/bin/git\n/usr/bin/python3\n/usr/bin/node\n/usr/bin/npm\n/usr/bin/sudo\n')
+                    if cmd=='cat /etc/hostname':
+                        return subprocess.CompletedProcess(args,0,b'nemesis\n')
+                    if cmd=='id nemesis':
+                        return subprocess.CompletedProcess(args,0,b'uid=1000(nemesis) gid=1000(nemesis)\n')
+                    if 'sudo -S' in cmd:
+                        return subprocess.CompletedProcess(args,0,b'root\n')
                     return subprocess.CompletedProcess(args,0,b'')
                 with patch.object(runtime,'_FILES_DIR',str(files)), \
                      patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
@@ -604,6 +613,8 @@ class MobileTests(unittest.TestCase):
                 (native/name).write_bytes(b'x')
             results=[
                 subprocess.CompletedProcess([],0,b'packages ok'),
+                subprocess.CompletedProcess([],0,b'/usr/bin/git\n/usr/bin/python3\n/usr/bin/node\n/usr/bin/npm\n/usr/bin/sudo\n'),
+                subprocess.CompletedProcess([],0,b'nemesis\n'),
                 subprocess.CompletedProcess([],0,b'uid=1000(nemesis)'),
                 subprocess.CompletedProcess([],139,b"We trust you have received the usual lecture\nroot\n"),
             ]
@@ -616,7 +627,8 @@ class MobileTests(unittest.TestCase):
                  patch.object(runtime,'_DNS_SERVERS',''), \
                  patch.object(runtime.subprocess,'run',side_effect=run):
                 runtime._bootstrap_tools('alpine',guest,None)  # must not raise
-            self.assertEqual(len(calls),3)
+            # paquets + 3 preuves requises + sudo
+            self.assertEqual(len(calls),5)
 
     def test_proot_verify_rejects_genuinely_broken_sudo(self):
         """sudo qui ne répond jamais 'root' : échec franc après 3 tentatives."""
@@ -631,16 +643,24 @@ class MobileTests(unittest.TestCase):
             calls=[]
             def run(args,**kwargs):
                 calls.append(args)
-                if len(calls)<=2: return subprocess.CompletedProcess([],0,b'ok')
-                return subprocess.CompletedProcess([],1,b'Sorry, try again.\n')
+                cmd=args[-1] if args else ''
+                if cmd.startswith('command -v git'):
+                    return subprocess.CompletedProcess(args,0,b'/usr/bin/git\n/usr/bin/python3\n/usr/bin/node\n/usr/bin/npm\n/usr/bin/sudo\n')
+                if cmd=='cat /etc/hostname':
+                    return subprocess.CompletedProcess(args,0,b'nemesis\n')
+                if cmd=='id nemesis':
+                    return subprocess.CompletedProcess(args,0,b'uid=1000(nemesis)\n')
+                if 'sudo -S' in cmd:
+                    return subprocess.CompletedProcess(args,1,b'Sorry, try again.\n')
+                return subprocess.CompletedProcess(args,0,b'ok')
             with patch.object(runtime,'_FILES_DIR',str(files)), \
                  patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
                  patch.object(runtime,'_DNS_SERVERS',''), \
                  patch.object(runtime.subprocess,'run',side_effect=run):
                 with self.assertRaisesRegex(RuntimeError,'sudo nemesis'):
                     runtime._bootstrap_tools('alpine',guest,None)
-            # paquets + requis + 3 tentatives sudo
-            self.assertEqual(len(calls),5)
+            # paquets + 3 preuves requises + 3 tentatives sudo
+            self.assertEqual(len(calls),7)
 
     def test_proot_arm_verify_tolerates_guest_interpreter_segfault(self):
         """ARM32 réel : python3/node du guest segfaultent sous PRoot.
@@ -660,6 +680,8 @@ class MobileTests(unittest.TestCase):
                 (native/name).write_bytes(b'x')
             results=[
                 subprocess.CompletedProcess([],0,b'packages ok'),
+                subprocess.CompletedProcess([],0,b'/usr/bin/git\n/usr/bin/python3\n/usr/bin/node\n/usr/bin/npm\n/usr/bin/sudo\n'),
+                subprocess.CompletedProcess([],0,b'nemesis\n'),
                 subprocess.CompletedProcess([],0,b'uid=1000(nemesis)'),
                 subprocess.CompletedProcess([],0,b'root\n'),
                 subprocess.CompletedProcess([],139,b'Segmentation fault'),
@@ -676,10 +698,46 @@ class MobileTests(unittest.TestCase):
                  patch.object(transport,'repositories',return_value=contextlib.nullcontext(None)), \
                  patch.object(runtime.subprocess,'run',side_effect=run):
                 runtime._bootstrap_tools('alpine',guest,None)  # must not raise
-            # paquets + requis + sudo + python/arm + node/arm (advisory)
-            self.assertEqual(len(calls),5)
+            # paquets + 3 preuves requises + sudo + python/arm + node/arm (advisory)
+            self.assertEqual(len(calls),7)
             self.assertIn('PY_OK',runtime._ARM_PY_CHECK)
             self.assertIn('JS_OK',runtime._ARM_NODE_CHECK)
+
+    def test_proot_verify_accepts_required_proofs_after_segfault(self):
+        """Preuves requises imprimées puis segfault (139) : succès accepté.
+
+        Même phénomène que sudo, appliqué aux contrôles requis : sur
+        l'appareil ARM32 réel, un processus guest peut mourir (signal 11)
+        après avoir produit la sortie attendue ; seul l'absence de preuve
+        doit faire échouer l'installation.
+        """
+        import tempfile, subprocess
+        import proot_runtime as runtime
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); files=root/'files'; native=root/'native'; guest=root/'guest'
+            (guest/'etc').mkdir(parents=True); native.mkdir()
+            for name in ('libproot.so','libproot-loader.so','libtalloc.so','libandroid-shmem.so'):
+                (native/name).write_bytes(b'x')
+            calls=[]
+            def run(args,**kwargs):
+                calls.append(args)
+                cmd=args[-1] if args else ''
+                if cmd.startswith('command -v git'):
+                    return subprocess.CompletedProcess(args,139,b'/usr/bin/git\n/usr/bin/python3\n/usr/bin/node\n/usr/bin/npm\n/usr/bin/sudo\nSegmentation fault\n')
+                if cmd=='cat /etc/hostname':
+                    return subprocess.CompletedProcess(args,139,b'nemesis\nSegmentation fault\n')
+                if cmd=='id nemesis':
+                    return subprocess.CompletedProcess(args,139,b'uid=1000(nemesis) gid=1000(nemesis) groups=1000(nemesis)\nSegmentation fault\n')
+                if 'sudo -S' in cmd:
+                    return subprocess.CompletedProcess(args,0,b'root\n')
+                return subprocess.CompletedProcess(args,0,b'packages ok')
+            with patch.object(runtime,'_FILES_DIR',str(files)), \
+                 patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \
+                 patch.object(runtime,'_DNS_SERVERS',''), \
+                 patch.object(runtime.subprocess,'run',side_effect=run):
+                runtime._bootstrap_tools('alpine',guest,None)  # must not raise
+            self.assertEqual(len(calls),5)  # paquets + 3 preuves requises + sudo
 
     def test_proot_seeds_current_app_ca_bundle_into_guest(self):
         import tempfile
@@ -707,6 +765,15 @@ class MobileTests(unittest.TestCase):
             calls=[]
             def run(args,**kwargs):
                 calls.append(args)
+                cmd=args[-1] if args else ''
+                if cmd.startswith('command -v git'):
+                    return subprocess.CompletedProcess(args,0,b'/usr/bin/git\n/usr/bin/python3\n/usr/bin/node\n/usr/bin/npm\n/usr/bin/sudo\n')
+                if cmd=='cat /etc/hostname':
+                    return subprocess.CompletedProcess(args,0,b'nemesis\n')
+                if cmd=='id nemesis':
+                    return subprocess.CompletedProcess(args,0,b'uid=1000(nemesis) gid=1000(nemesis)\n')
+                if 'sudo -S' in cmd:
+                    return subprocess.CompletedProcess(args,0,b'root\n')
                 return subprocess.CompletedProcess(args,0,b'')
             with patch.object(runtime,'_FILES_DIR',str(files)), \
                  patch.object(runtime,'_NATIVE_LIB_DIR',str(native)), \

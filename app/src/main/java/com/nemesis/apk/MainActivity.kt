@@ -326,7 +326,10 @@ class MainActivity : Activity() {
 
     private fun initRuntimeSafely(): Boolean {
         return try {
-            if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+            if (!Python.isStarted()) {
+                AgentRuntimeBootstrap.refreshExtractedPythonSources(this)
+                Python.start(AndroidPlatform(this))
+            }
             if (!busy) configureStorage()
             try {
                 SshBridge.init(this); AndroidComputerBridge.init(this); McpSecretBridge.init(this); GoogleWorkspaceBridge.init(this)
