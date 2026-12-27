@@ -5,6 +5,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -77,13 +78,37 @@ def _subagent_tools(offered, profile):
     return {k: v for k, v in offered.items() if k in allowed_base}
 
 
-def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5):
+class _SubagentTracker:
+    def __init__(self, sid):
+        self._sid = sid
+        self._lock = threading.Lock()
+        self._items = {}
+
+    def update(self, agent_id, **fields):
+        with self._lock:
+            row = self._items.setdefault(agent_id, {'id': agent_id, 'started': time.monotonic()})
+            row.update(fields)
+            row['elapsed_ms'] = int((time.monotonic() - row['started']) * 1000)
+            payload = [
+                {k: v for k, v in r.items() if k != 'started'}
+                for r in self._items.values()
+            ]
+        store._set_subagents(self._sid, payload)
+
+    def clear(self):
+        with self._lock:
+            self._items.clear()
+        store._set_subagents(self._sid, [])
+
+
+def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tracker=None, agent_id='sa-1'):
+    t0 = time.monotonic()
     role = str(spec.get('role') or 'Spécialiste').strip()[:80]
     task = str(spec.get('task') or '').strip()[:4000]
     context = str(spec.get('context') or '').strip()[:6000]
     profile = str(spec.get('profile') or 'analysis').strip()
     if not task:
-        return {'success': False, 'role': role, 'error': 'Sous-tâche vide.'}
+        return {'success': False, 'id': agent_id, 'role': role, 'profile': profile, 'task': '', 'elapsed_ms': 0, 'steps': 0, 'error': 'Sous-tâche vide.'}
     sub_tools = _subagent_tools(offered, profile)
     sub_system = (
         f"Tu es un sous-agent spécialisé de NEMESIS ({role}, profil : {profile}). "
@@ -96,9 +121,17 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5):
     sub_opts['output'] = min(int(opts.get('output') or 2048), 2048)
     sub_opts['tools_enabled'] = bool(sub_tools)
     messages = [{'role': 'system', 'content': sub_system}, {'role': 'user', 'content': user_msg}]
-    for _ in range(max_steps):
+    if tracker:
+        tracker.update(agent_id, role=role, profile=profile, task=task[:160], status='running', step=0, max_steps=max_steps, last_tool='', summary='')
+    for idx in range(max_steps):
+        step_num = idx + 1
         if store._CANCEL.is_set():
-            return {'success': False, 'role': role, 'error': 'Tâche annulée.'}
+            elapsed = int((time.monotonic() - t0) * 1000)
+            if tracker:
+                tracker.update(agent_id, status='error', step=step_num, summary='Tâche annulée.')
+            return {'success': False, 'id': agent_id, 'role': role, 'profile': profile, 'task': task[:160], 'elapsed_ms': elapsed, 'steps': step_num, 'error': 'Tâche annulée.'}
+        if tracker:
+            tracker.update(agent_id, status='running', step=step_num)
         payload = {
             'model': (opts.get('model') or {}).get('id'),
             'messages': messages,
@@ -112,13 +145,23 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5):
         try:
             step = th.complete(key, payload, lambda _x: None, store._CANCEL, base_url=base_url)
         except Exception as exc:
-            return {'success': False, 'role': role, 'error': str(exc)[:260]}
+            err = str(exc)[:260]
+            elapsed = int((time.monotonic() - t0) * 1000)
+            if tracker:
+                tracker.update(agent_id, status='error', step=step_num, summary=err)
+            return {'success': False, 'id': agent_id, 'role': role, 'profile': profile, 'task': task[:160], 'elapsed_ms': elapsed, 'steps': step_num, 'error': err}
         if isinstance(step, str):
-            return {'success': True, 'role': role, 'profile': profile, 'summary': _redact(step, key)[:12000]}
+            summary = _redact(step, key)[:12000]
+            elapsed = int((time.monotonic() - t0) * 1000)
+            if tracker:
+                tracker.update(agent_id, status='done', step=step_num, summary=summary[:280])
+            return {'success': True, 'id': agent_id, 'role': role, 'profile': profile, 'task': task[:160], 'elapsed_ms': elapsed, 'steps': step_num, 'summary': summary}
         calls = step.get('tool_calls') or []
         feedback = []
         for c in calls[:6]:
             cid = c['id']; fn = c['function']; n = fn['name']
+            if tracker:
+                tracker.update(agent_id, status='running', step=step_num, last_tool=n)
             try:
                 args = th.arguments(fn['arguments'])
                 if n not in sub_tools:
@@ -129,7 +172,11 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5):
                 res = {'success': False, 'error': str(exc)[:220]}
             feedback.append({'role': 'tool', 'tool_call_id': cid, 'content': json.dumps(res, ensure_ascii=False, separators=(',', ':'))})
         messages = messages + [step] + feedback
-    return {'success': True, 'role': role, 'profile': profile, 'summary': 'Limite d’étapes atteinte pour ce sous-agent ; vérifiez les éléments déjà recueillis.'}
+    elapsed = int((time.monotonic() - t0) * 1000)
+    note = 'Limite d’étapes atteinte pour ce sous-agent ; vérifiez les éléments déjà recueillis.'
+    if tracker:
+        tracker.update(agent_id, status='done', step=max_steps, summary=note)
+    return {'success': True, 'id': agent_id, 'role': role, 'profile': profile, 'task': task[:160], 'elapsed_ms': elapsed, 'steps': max_steps, 'summary': note}
 
 
 def _turn(sid,text,files,opts,key,start,progress,on_save):
@@ -193,15 +240,19 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
             mid=store._tool_start(sid,n,args)
             try:
                 if n == 'subagent_run':
-                    raw = _run_subagent(mode, sid, offered, opts, key, base_url, args)
+                    tracker = _SubagentTracker(sid)
+                    raw = _run_subagent(mode, sid, offered, opts, key, base_url, args, tracker=tracker, agent_id='sa-1')
+                    tracker.clear()
                 elif n == 'subagent_parallel':
                     tasks = args.get('tasks') or []
                     if not isinstance(tasks, list) or not tasks:
                         raw = {'success': False, 'error': 'Aucune sous-tâche fournie.'}
                     else:
                         clipped = tasks[:4]
+                        tracker = _SubagentTracker(sid)
                         with ThreadPoolExecutor(max_workers=len(clipped)) as pool:
-                            results = list(pool.map(lambda t: _run_subagent(mode, sid, offered, opts, key, base_url, t), clipped))
+                            results = list(pool.map(lambda pair: _run_subagent(mode, sid, offered, opts, key, base_url, pair[1], tracker=tracker, agent_id=f'sa-{pair[0] + 1}'), enumerate(clipped)))
+                        tracker.clear()
                         raw = {'success': any(r.get('success') for r in results), 'count': len(results), 'results': results}
                 else:
                     if n in offered:store._before_alternate_writer(outcome,sid,n,args)
@@ -242,5 +293,7 @@ def send(sid, text, attachments_json, settings_json, api_key):
             if saved:store._message(sid,'error',msg)
             result={'ok':False,'error':msg,'not_submitted':not saved}
         finally:
-            with store._db() as db:db.execute('DELETE FROM live_progress WHERE session_id=?',(sid,))
+            with store._db() as db:
+                db.execute('DELETE FROM live_progress WHERE session_id=?',(sid,))
+                db.execute('DELETE FROM preferences WHERE key=?',('subagents:'+sid,))
     return json.dumps(result,ensure_ascii=False)

@@ -31,7 +31,8 @@ internal class ConversationSidebar(
     close: (() -> Unit)?,
     private val sectionKey: String = selected,
     private val project: String? = null,
-    private val connectorCount: Int = 0
+    private val connectorCount: Int = 0,
+    private val onSearch: ((String, (JSONArray) -> Unit) -> Unit)? = null
 ) : LinearLayout(ctx) {
 
     data class Position(val query: String = "", val first: Int = 0, val offset: Int = 0)
@@ -41,8 +42,12 @@ internal class ConversationSidebar(
     private val source = mutableListOf<JSONObject>()
     private var visible = listOf<JSONObject>()
     private var loaded = false
+    private val searchHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var pendingSearch: Runnable? = null
+    private var searchSerial = 0
 
     private val search = EditText(ctx)
+    private val clearSearchBtn = FrameLayout(ctx)
     private val threads = ListView(ctx)
     private val countBadge = TextView(ctx)
     private val empty = text("Chargement…", 13.5f, ui.muted)
@@ -165,6 +170,7 @@ internal class ConversationSidebar(
             h.name.setTextColor(if (active) ui.clay else ui.ink)
             h.name.typeface = if (active) ui.medium else ui.body
             h.pinIcon.visibility = if (pinned) View.VISIBLE else View.GONE
+            val snippet = t.optString("snippet").trim()
             val subtitleParts = buildList {
                 add(
                     when {
@@ -176,7 +182,7 @@ internal class ConversationSidebar(
                 if (pinned) add("Épinglée")
                 if (t.optInt("uncertain") == 1) add("À vérifier")
             }
-            h.tag.text = subtitleParts.joinToString(" · ")
+            h.tag.text = if (snippet.isNotBlank() && search.text.isNotBlank()) "« $snippet »" else subtitleParts.joinToString(" · ")
             shell.background = ui.rounded(context, if (active) ui.tint else Color.TRANSPARENT, 11)
             h.main.contentDescription = "$title, ${h.tag.text}"
             h.main.setOnClickListener { hideIme(); open(t) }
@@ -258,6 +264,16 @@ internal class ConversationSidebar(
             }
         }
         searchBox.addView(search, lp(0, 48, 1f))
+        clearSearchBtn.apply {
+            contentDescription = "Effacer la recherche"
+            isClickable = true
+            isFocusable = true
+            background = ui.ripple(context, Color.TRANSPARENT, 99)
+            visibility = if (previous.query.isNotEmpty()) View.VISIBLE else View.GONE
+            addView(StudioGlyph(context, "close", ui.muted), FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER))
+            setOnClickListener { search.setText("") }
+        }
+        searchBox.addView(clearSearchBtn, lp(40, 48))
         top.addView(searchBox)
         top.addView(gap(8))
 
@@ -353,10 +369,37 @@ internal class ConversationSidebar(
             override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
             override fun afterTextChanged(s: Editable?) {}
             override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
+                val q = s?.toString().orEmpty()
+                clearSearchBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
                 filter()
                 threads.setSelection(0)
+                pendingSearch?.let { searchHandler.removeCallbacks(it) }
+                val cb = onSearch
+                if (cb != null && q.trim().length >= 2) {
+                    val ticket = ++searchSerial
+                    val run = Runnable {
+                        cb(q.trim()) { matches ->
+                            if (ticket != searchSerial || !isAttachedToWindow) return@cb
+                            val list = mutableListOf<JSONObject>()
+                            for (i in 0 until matches.length()) {
+                                matches.optJSONObject(i)?.let { list.add(it) }
+                            }
+                            visible = list
+                            countBadge.text = if (visible.isNotEmpty()) visible.size.toString() else ""
+                            empty.text = if (visible.isEmpty()) "Aucun résultat pour « ${q.trim()} »." else ""
+                            adapter.notifyDataSetChanged()
+                        }
+                    }
+                    pendingSearch = run
+                    searchHandler.postDelayed(run, 220L)
+                }
             }
         })
+    }
+
+    override fun onDetachedFromWindow() {
+        pendingSearch?.let { searchHandler.removeCallbacks(it) }
+        super.onDetachedFromWindow()
     }
 
     fun bind(items: JSONArray) {
@@ -386,7 +429,9 @@ internal class ConversationSidebar(
 
     private fun filter() {
         val q = search.text.toString().trim()
-        visible = if (q.isEmpty()) source.toList() else source.filter { it.optString("title").contains(q, true) }
+        visible = if (q.isEmpty()) source.toList() else source.filter {
+            it.optString("title").contains(q, true) || it.optString("snippet").contains(q, true)
+        }
         countBadge.text = if (loaded && visible.isNotEmpty()) visible.size.toString() else ""
         empty.text = when {
             !loaded -> "Chargement…"

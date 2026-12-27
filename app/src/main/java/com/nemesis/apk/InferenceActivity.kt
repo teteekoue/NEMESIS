@@ -247,10 +247,6 @@ class InferenceActivity : Activity() {
             setText(value)
         }
 
-    private fun publicTest() =
-        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-            java.io.File(filesDir, ".harbor-public-preview").isFile
-
     private fun busy() = JobRunner.busySession != null
 
     private fun toggle(id: String) {
@@ -671,11 +667,6 @@ class InferenceActivity : Activity() {
         hero.addView(ui.badge(this, if (active) "ACTIF" else "INACTIF", if (active) ui.success else ui.muted, if (active) ui.successTint else ui.surfaceWarm))
         body.addView(hero)
 
-        if (publicTest()) {
-            gap(body, 8)
-            body.addView(txt("Sélection limitée aux modèles :free.", 12f, ui.muted))
-        }
-
         // 1. API Key Card
         val a = group("AUTHENTIFICATION")
         val keyRow = row()
@@ -918,7 +909,6 @@ class InferenceActivity : Activity() {
     private fun pickModel() {
         val arr = InferenceStore.models(this)
         val entries = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-            .filter { !publicTest() || it.optString("id").endsWith(":free") }
         val currentId = InferenceStore.selected(this)
         sheet("Choisir un modèle", "${entries.size} modèle${if (entries.size > 1) "s" else ""} disponible${if (entries.size > 1) "s" else ""}") { box, dlg ->
             val filter = styledInput("Rechercher un modèle…")

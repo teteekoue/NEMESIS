@@ -261,4 +261,101 @@ class StartupSmokeTest {
         InferenceStore.deleteCustomProvider(ctx, id)
         org.junit.Assert.assertEquals(InferenceStore.NEM, InferenceStore.engine(ctx))
     }
+
+    @Test
+    fun testNewFeaturesAndNoDemoArtifacts() {
+        val act = Robolectric.buildActivity(Activity::class.java).setup().get()
+        StudioDesign.init(act)
+
+        // 1. VoiceController markdown stripping
+        val clean = VoiceController.stripMarkdown("### Titre\n**Gras** et `code` [lien](https://example.com)\n```kt\nprintln(1)\n```")
+        assertTrue(clean.contains("Titre"))
+        assertTrue(clean.contains("Gras"))
+        assertTrue(clean.contains("lien"))
+        org.junit.Assert.assertFalse(clean.contains("###"))
+        org.junit.Assert.assertFalse(clean.contains("**"))
+        org.junit.Assert.assertFalse(clean.contains("println"))
+
+        // 2. ConversationExporter markdown & plain text
+        val transcript = JSONObject()
+            .put("title", "Architecture Compose")
+            .put("mode", "code")
+            .put("messages", JSONArray()
+                .put(JSONObject().put("role", "user").put("text", "Crée un aperçu web"))
+                .put(JSONObject().put("role", "assistant").put("text", "Serveur lancé sur le port 5173.")))
+        val md = ConversationExporter.buildMarkdown(transcript)
+        val txt = ConversationExporter.buildPlainText(transcript)
+        assertTrue(md.contains("# Architecture Compose"))
+        assertTrue(md.contains("Serveur lancé sur le port 5173."))
+        assertTrue(txt.contains("ARCHITECTURE COMPOSE"))
+        assertTrue(txt.contains("Crée un aperçu web"))
+
+        // 3. TurnActivityBand structured sub-agent card
+        val subDetail = JSONObject().put("result", JSONObject().put("results", JSONArray().put(
+            JSONObject()
+                .put("id", "sa1")
+                .put("role", "Audit UI")
+                .put("profile", "research")
+                .put("task", "Vérifier l'accessibilité")
+                .put("ok", true)
+                .put("steps", 3)
+                .put("elapsed_ms", 2400)
+                .put("summary", "Tous les boutons atteignent 48dp.")
+        )))
+        val band = TurnActivityBand(
+            act,
+            inspect = { _, _ -> },
+            load = { _, cb ->
+                cb(JSONObject()
+                    .put("size", 20)
+                    .put("total", 1)
+                    .put("events", JSONArray().put(
+                        JSONObject()
+                            .put("id", 1L)
+                            .put("tool", "subagent_parallel")
+                            .put("state", "ok")
+                            .put("target", "Audit UI")
+                            .put("preview", "1 sous-agent terminé")
+                    )))
+            },
+            detail = { _, cb -> cb(subDetail) },
+            initialExpanded = true
+        )
+        band.bind(JSONObject().put("count", 1).put("names", JSONObject().put("subagent_parallel", 1)), false)
+        assertTrue(band.childCount > 0)
+
+        // 4. ConversationSidebar search callback wiring
+        var lastQuery = ""
+        val sidebar = ConversationSidebar(
+            act, "agent", "s1", ConversationSidebar.Position(),
+            {}, {}, {}, {}, "agent", null, connectorCount = 0,
+            onSearch = { q, cb ->
+                lastQuery = q
+                cb(JSONArray().put(JSONObject().put("id", "s2").put("title", "Résultat").put("snippet", "mot-clé trouvé")))
+            }
+        )
+        assertTrue(sidebar.childCount > 0)
+
+        // 5. SandboxPreviewDialog renders without FLAG_SECURE and cleans up safely
+        SandboxPreviewDialog.show(
+            activity = act,
+            sessionId = "s1",
+            initialUrl = null,
+            discover = { _, cb ->
+                cb(JSONObject()
+                    .put("running", false)
+                    .put("open_ports", JSONArray().put(5173))
+                    .put("html_files", JSONArray().put("index.html")))
+            },
+            loadHtml = { _, _, cb -> cb(JSONObject().put("ok", true).put("html", "<h1>OK</h1>")) },
+            stopServer = { _, cb -> cb(true) }
+        )
+        val dlg = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+        org.junit.Assert.assertNotNull(dlg)
+        assertTrue(dlg!!.isShowing)
+        org.junit.Assert.assertEquals(0, dlg.window!!.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        dlg.dismiss()
+        org.junit.Assert.assertEquals("", lastQuery)
+    }
 }
+

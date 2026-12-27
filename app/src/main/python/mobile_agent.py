@@ -122,6 +122,7 @@ def configure(files_dir, port=8090, token='', shared_dir='', native_lib_dir='', 
         notice = '\n\nAucun outil utilisé pour cette réponse.'
         db.execute("UPDATE messages SET text=substr(text,1,length(text)-length(?)) WHERE role='assistant' AND substr(text,-length(?))=?", (notice,notice,notice))
     _cleanup_preview_demo()
+    _cleanup_ui_demo()
     migration_warnings=[]
     if _VOLUME:
         with _db() as db: ids=[r['id'] for r in db.execute("SELECT id FROM sessions WHERE mode IN ('work','code')")]
@@ -189,177 +190,195 @@ def _cleanup_preview_demo():
 _UI_DEMO_TITLE = 'Audit architecture & rapport'
 
 
-def seed_ui_demo(force=False):
-    """Create a realistic local test conversation showcasing tool calls, artifacts, and Markdown."""
+def _cleanup_ui_demo():
+    """Remove only the legacy synthetic UI demo thread when every tool entry is marked demo=True."""
     with _db() as db:
-        if not force:
-            existing = db.execute("SELECT id FROM sessions WHERE title=? AND mode='work' ORDER BY updated DESC LIMIT 1", (_UI_DEMO_TITLE,)).fetchone()
-            if existing:
-                return _data({'ok': True, 'id': existing['id'], 'created': False})
-            any_row = db.execute('SELECT id FROM sessions LIMIT 1').fetchone()
-            if any_row:
-                return _data({'ok': True, 'id': '', 'created': False})
+        candidates = db.execute("SELECT id FROM sessions WHERE title=? AND mode='work' AND project_id IS NULL", (_UI_DEMO_TITLE,)).fetchall()
+        for candidate in candidates:
+            sid = candidate['id']
+            tools = db.execute("SELECT text FROM messages WHERE session_id=? AND role='tool'", (sid,)).fetchall()
+            if not tools:
+                continue
+            try:
+                is_synthetic = all(json.loads(t['text']).get('result', {}).get('demo') is True for t in tools)
+            except (TypeError, ValueError, AttributeError):
+                is_synthetic = False
+            if not is_synthetic:
+                continue
+            for table in ('live_progress','feature_announced','connector_active','connector_announced','automations','todos','messages'):
+                db.execute('DELETE FROM %s WHERE session_id=?' % table, (sid,))
+            db.execute('DELETE FROM sessions WHERE id=?', (sid,))
 
-        sid = str(uuid.uuid4())
-        now = time.time()
-        db.execute(
-            'INSERT INTO sessions(id,title,mode,created,updated,project_id,pinned) VALUES(?,?,?,?,?,?,?)',
-            (sid, _UI_DEMO_TITLE, 'work', now - 180, now - 15, None, 1)
-        )
 
-        # Turn 1: User request
-        db.execute(
-            'INSERT INTO messages(session_id,role,text,created,phase) VALUES(?,?,?,?,?)',
-            (
-                sid,
-                'user',
-                "Peux-tu analyser l'architecture de NEMESIS, vérifier les bonnes pratiques pour les appels d'outils sur mobile, puis me préparer un court rapport de synthèse en Markdown ?",
-                now - 175,
-                ''
-            )
-        )
+def _set_subagents(sid, items):
+    if _ROOT is None:
+        return
+    try:
+        key = 'subagents:' + str(sid)
+        with _db() as db:
+            if not items:
+                db.execute('DELETE FROM preferences WHERE key=?', (key,))
+            else:
+                db.execute('INSERT INTO preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                           (key, json.dumps(items, ensure_ascii=False, separators=(',', ':'))))
+    except Exception:
+        pass
 
-        # Turn 1: Assistant intro cue
-        db.execute(
-            'INSERT INTO messages(session_id,role,text,created,phase) VALUES(?,?,?,?,?)',
-            (
-                sid,
-                'assistant',
-                "Je vais explorer les modules du projet, comparer les modèles d’affichage d’outils sur mobile et enregistrer une fiche de synthèse claire.",
-                now - 170,
-                'progress'
-            )
-        )
 
-        # Turn 1: Tool calls (realistic, clearly marked demo data)
-        tool_steps = [
-            (
-                'web_search',
-                {'query': 'mobile AI agent UX collapsible tool calls markdown rendering'},
-                {
-                    'success': True,
-                    'demo': True,
-                    'results': [
-                        {'title': 'Editorial AI Interfaces — Warm Neutrals & Disclosure Patterns', 'snippet': 'Grouping tool executions into calm, expandable cards prevents chat noise while preserving transparency.'},
-                        {'title': 'Readable Long-Form Responses on Android', 'snippet': 'Pairing a literary serif for answers with crisp sans-serif controls improves reading comfort.'}
-                    ]
-                },
-                now - 164
-            ),
-            (
-                'list_dir',
-                {'path': 'app/src/main/java/com/nemesis/apk'},
-                {
-                    'success': True,
-                    'demo': True,
-                    'entries': [
-                        'MainActivity.kt', 'StudioDesign.kt', 'ConversationSidebar.kt',
-                        'TurnActivityBand.kt', 'InferenceActivity.kt', 'SshBridge.kt',
-                        'McpSecretBridge.kt', 'GoogleWorkspaceBridge.kt'
-                    ]
-                },
-                now - 158
-            ),
-            (
-                'bash',
-                {'command': 'wc -l app/src/main/python/*.py | tail -n 5'},
-                {
-                    'success': True,
-                    'demo': True,
-                    'exit_code': 0,
-                    'stdout': '   104 app/src/main/python/thread_display.py\n   218 app/src/main/python/mcp_client.py\n   342 app/src/main/python/proot_runtime.py\n  2385 app/src/main/python/mobile_agent.py\n  4920 total'
-                },
-                now - 151
-            ),
-            (
-                'write_file',
-                {'filename': 'rapport_architecture_nemesis.md', 'content': '# Rapport Architecture NEMESIS\n...'},
-                {
-                    'success': True,
-                    'demo': True,
-                    'path': 'rapport_architecture_nemesis.md',
-                    'bytes': 1248,
-                    'note': 'Rapport enregistré dans le workspace de cette discussion.'
-                },
-                now - 144
-            ),
-        ]
+def subagent_status(sid):
+    key = 'subagents:' + str(sid)
+    try:
+        with _db() as db:
+            row = db.execute('SELECT value FROM preferences WHERE key=?', (key,)).fetchone()
+        if not row or not row['value']:
+            return _data([])
+        return str(row['value'])
+    except Exception:
+        return _data([])
 
-        for name, params, res, ts in tool_steps:
-            payload = json.dumps({'name': name, 'parameters': params, 'result': res}, ensure_ascii=False)
-            brief_json = json.dumps(display.brief(name, params, res), ensure_ascii=False)
-            db.execute(
-                'INSERT INTO messages(session_id,role,text,created,phase,ui_brief) VALUES(?,?,?,?,?,?)',
-                (sid, 'tool', payload, ts, '', brief_json)
-            )
 
-        # Turn 1: Rich Markdown final answer
-        answer_1 = """Voici la synthèse de l’architecture locale de **NEMESIS** et les recommandations appliquées à l’interface.
+def search_sessions(query, section='agent', project=''):
+    q = str(query or '').strip()
+    if not q:
+        return sidebar_sessions(section, project)
+    if section not in ('agent', 'code', 'projects'):
+        section = 'agent'
+    cond = {
+        'agent': "s.project_id IS NULL AND s.mode IN ('work','chat')",
+        'code': "s.project_id IS NULL AND s.mode='code'",
+        'projects': 's.project_id IS NOT NULL'
+    }[section]
+    args = []
+    if section == 'projects' and project:
+        cond += ' AND s.project_id=?'
+        args.append(project)
+    like = '%' + q.replace('%', '\\%').replace('_', '\\_') + '%'
+    sql = (
+        "SELECT s.id,s.title,s.mode,s.project_id,s.uncertain,s.pinned,p.name AS project_name,"
+        " (SELECT substr(m.text, max(1, instr(lower(m.text), lower(?)) - 28), 96)"
+        "  FROM messages m WHERE m.session_id=s.id AND m.role IN ('user','assistant')"
+        "  AND m.text LIKE ? ESCAPE '\\' ORDER BY m.id DESC LIMIT 1) AS snippet"
+        " FROM sessions s LEFT JOIN projects p ON p.id=s.project_id"
+        " WHERE " + cond +
+        " AND (s.title LIKE ? ESCAPE '\\' OR EXISTS ("
+        "   SELECT 1 FROM messages m WHERE m.session_id=s.id AND m.role IN ('user','assistant')"
+        "   AND m.text LIKE ? ESCAPE '\\'))"
+        " ORDER BY s.pinned DESC, s.updated DESC, s.id LIMIT 60"
+    )
+    params = [q, like] + args + [like, like]
+    with _db() as db:
+        rows = db.execute(sql, params).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        snip = str(item.get('snippet') or '').replace('\n', ' ').strip()
+        item['snippet'] = snip
+        out.append(item)
+    return _data(out)
 
-### Points forts constatés
-- **Moteur local autonome** : Python 3.11 embarqué via Chaquopy avec gestion SQLite des discussions, mémoires et automatisations.
-- **Séparation claire des rôles** : les appels d’outils sont regroupés par tour utilisateur dans `TurnActivityBand`, sans noyer le fil de lecture.
-- **Sécurité locale** : les jetons Bearer MCP et clés API sont chiffrés via *Android Keystore*.
 
-### Aperçu comparatif
+def export_session(sid):
+    with _db() as db:
+        row = db.execute('SELECT id,title,mode,created,updated FROM sessions WHERE id=?', (str(sid),)).fetchone()
+        if not row:
+            return _data({'ok': False, 'error': 'Discussion introuvable.'})
+        msgs = db.execute(
+            "SELECT id,role,text,duration_ms,phase,created FROM messages WHERE session_id=? AND role IN ('user','assistant','tool','error') ORDER BY id",
+            (str(sid),)
+        ).fetchall()
+    exported = []
+    for m in msgs:
+        role = m['role']
+        phase = m['phase'] or ''
+        if role == 'tool':
+            b = display._decode(m['text'])
+            exported.append({'role': 'tool', 'tool': b.get('tool', 'outil'), 'state': b.get('state', 'ok'), 'target': b.get('target', '')})
+        elif role == 'assistant' and phase == 'progress':
+            continue
+        else:
+            exported.append({
+                'role': role,
+                'text': display.scrub(m['text'] or ''),
+                'duration_ms': m['duration_ms'],
+                'created': m['created']
+            })
+    return _data({
+        'ok': True,
+        'id': row['id'],
+        'title': row['title'] or 'Discussion NEMESIS',
+        'mode': row['mode'] or 'work',
+        'created': row['created'],
+        'updated': row['updated'],
+        'messages': exported
+    })
 
-| Composant | Rôle principal | État |
-|---|---|---|
-| `StudioDesign` | Thème parchemin & sombre, typographie | Prêt |
-| `TurnActivityBand` | Cartes d’outils repliables | Amélioré |
-| `ConversationSidebar` | Navigation, recherche et historique | Refondu |
-| `Connecteurs & MCP` | Google Workspace + catalogue MCP | Étendu |
 
-### Exemple de configuration MCP
-```json
-{
-  "name": "GitHub",
-  "transport": "http",
-  "target": "https://api.githubcopilot.com/mcp/"
-}
-```
-
-Le rapport complet a été généré dans le fichier **`rapport_architecture_nemesis.md`** ci-dessous. *(Note : cette conversation est un exemple de test local — aucun appel réseau externe n’a été lancé.)*"""
-
-        db.execute(
-            'INSERT INTO messages(session_id,role,text,created,duration_ms,phase) VALUES(?,?,?,?,?,?)',
-            (sid, 'assistant', answer_1, now - 135, 11400, 'final')
-        )
-
-        # Turn 2: Short follow-up demonstrating multi-turn conversation flow
-        db.execute(
-            'INSERT INTO messages(session_id,role,text,created,phase) VALUES(?,?,?,?,?)',
-            (sid, 'user', 'Parfait ! Donne-moi juste une checklist en 3 points pour tester les connecteurs.', now - 40, '')
-        )
-        answer_2 = """1. Ouvrez **Connecteurs** depuis le menu latéral ou les **Paramètres**.
-2. Sélectionnez un service du catalogue (par exemple *Notion*, *GitHub* ou *Google Workspace*) et renseignez votre accès ou URL MCP.
-3. Appuyez sur **Tester la connexion** pour vérifier la liste réelle des outils exposés avant de l’activer dans une discussion."""
-        db.execute(
-            'INSERT INTO messages(session_id,role,text,created,duration_ms,phase) VALUES(?,?,?,?,?,?)',
-            (sid, 'assistant', answer_2, now - 20, 3200, 'final')
-        )
-
-    # Write the real Markdown deliverable so tapping the artifact tile opens cleanly.
-    if _VOLUME:
+def preview_discover(session_id):
+    import socket
+    sid = str(session_id or '').strip()
+    status = {}
+    try:
+        status = json.loads(web_preview_status(sid)) if sid else {}
+    except Exception:
+        status = {'running': False}
+    open_ports = []
+    for port in (5173, 3000, 4173, 8000, 8080, 5000, 8888, 4200):
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=0.06):
+                open_ports.append(port)
+        except OSError:
+            pass
+    html_files = []
+    if sid and _VOLUME:
         try:
             root = _session_root(sid)
-            root.mkdir(parents=True, exist_ok=True)
-            report = (
-                "# Rapport d'architecture — NEMESIS (Démo UI)\n\n"
-                "Cette fiche de synthèse accompagne la discussion de test pour valider l'aperçu des artefacts.\n\n"
-                "## Stack embarquée\n"
-                "- Android natif (Kotlin) + thème clair parchemin & sombre charbon\n"
-                "- Polices locales : Newsreader, Inter, JetBrains Mono\n"
-                "- Agent Python 3.11 embarqué via Chaquopy\n"
-                "- Connecteurs natifs (Google Workspace) et catalogue MCP HTTP/SSH\n\n"
-                "## Confidentialité\n"
-                "Tout s'exécute localement sur l'appareil, gratuitement et sans abonnement.\n"
-            )
-            (root / 'rapport_architecture_nemesis.md').write_text(report, encoding='utf-8')
+            if root.is_dir():
+                preferred = ['index.html', 'dist/index.html', 'build/index.html', 'public/index.html', 'out/index.html', 'app/index.html']
+                seen = set()
+                for rel in preferred:
+                    p = root / rel
+                    if p.is_file() and rel not in seen:
+                        html_files.append(rel); seen.add(rel)
+                if len(html_files) < 10:
+                    for p in root.rglob('*.html'):
+                        if any(part in ('node_modules', '.git', '__pycache__') for part in p.parts):
+                            continue
+                        rel = p.relative_to(root).as_posix()
+                        if rel not in seen:
+                            html_files.append(rel); seen.add(rel)
+                        if len(html_files) >= 10:
+                            break
         except Exception:
             pass
+    return _data({
+        'ok': True,
+        'running': bool(status.get('running')),
+        'url': str(status.get('url') or ''),
+        'port': status.get('port') or 0,
+        'path': str(status.get('path') or ''),
+        'open_ports': open_ports,
+        'html_files': html_files,
+        'env': _active_environment() or 'none'
+    })
 
-    return _data({'ok': True, 'id': sid, 'created': True})
+
+def read_preview_html(session_id, rel_path):
+    sid = str(session_id or '').strip()
+    rel = _relative(rel_path)
+    if not rel.lower().endswith(('.html', '.htm')):
+        return _data({'ok': False, 'error': 'Seuls les fichiers HTML sont prévisualisables.'})
+    try:
+        root = _session_root(sid).resolve()
+        target = (root / rel).resolve()
+        if root not in target.parents or not target.is_file():
+            return _data({'ok': False, 'error': 'Fichier introuvable dans le workspace.'})
+        if target.stat().st_size > 1_500_000:
+            return _data({'ok': False, 'error': 'Fichier HTML trop volumineux (> 1,5 Mo).'})
+        html = target.read_text(encoding='utf-8', errors='replace')
+        base_uri = 'file://' + str(target.parent) + '/'
+        return _data({'ok': True, 'path': rel, 'html': html, 'base_url': base_uri})
+    except Exception as exc:
+        return _data({'ok': False, 'error': str(exc)[:200]})
 
 
 

@@ -486,6 +486,82 @@ internal class TurnActivityBand(
                 val args = v.optJSONObject("parameters") ?: JSONObject()
                 val result = v.optJSONObject("result") ?: JSONObject()
 
+                if (name == "subagent_run" || name == "subagent_parallel") {
+                    val items = mutableListOf<JSONObject>()
+                    if (name == "subagent_parallel") {
+                        val arr = result.optJSONArray("results")
+                        if (arr != null) {
+                            for (idx in 0 until arr.length()) arr.optJSONObject(idx)?.let { items.add(it) }
+                        }
+                    } else if (result.has("role") || result.has("summary") || result.has("error")) {
+                        items.add(result)
+                    }
+                    if (items.isNotEmpty()) {
+                        output.addView(label("SOUS-AGENTS (${items.size})", 10f, ui.clay, bold = true).apply {
+                            letterSpacing = 0.08f
+                            setPadding(0, 0, 0, dp(6))
+                        })
+                        for (sub in items) {
+                            val okSub = sub.optBoolean("success", false)
+                            val roleName = sub.optString("role", "Spécialiste")
+                            val prof = sub.optString("profile", "analysis").uppercase()
+                            val elapsedMs = sub.optLong("elapsed_ms", 0L)
+                            val stepCount = sub.optInt("steps", 0)
+                            val taskTxt = sub.optString("task")
+                            val sumTxt = sub.optString("summary").ifBlank { sub.optString("error") }
+
+                            val subCard = LinearLayout(context).apply {
+                                orientation = VERTICAL
+                                background = ui.rounded(context, ui.surface, 10, if (okSub) ui.edge else ui.error)
+                                setPadding(dp(10), dp(8), dp(10), dp(8))
+                            }
+                            val sHead = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+                            sHead.addView(ui.iconBadge(context, if (okSub) "check" else "alert", if (okSub) ui.success else ui.error, if (okSub) ui.successTint else ui.errorTint, 22, 12, 99), LayoutParams(dp(22), dp(22)))
+                            sHead.addView(View(context), LayoutParams(dp(8), 1))
+                            sHead.addView(label(roleName, 13f, ui.ink, bold = true).apply {
+                                maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                            }, LayoutParams(0, -2, 1f))
+                            sHead.addView(ui.badge(context, prof, ui.clay, ui.tint))
+                            subCard.addView(sHead)
+                            val metaParts = buildList {
+                                if (stepCount > 0) add("$stepCount étape${if (stepCount > 1) "s" else ""}")
+                                if (elapsedMs > 0L) add(String.format(java.util.Locale.FRENCH, "%.1f s", elapsedMs / 1000.0))
+                            }
+                            if (metaParts.isNotEmpty()) {
+                                subCard.addView(label(metaParts.joinToString(" · "), 11f, ui.muted).apply { setPadding(0, dp(3), 0, 0) })
+                            }
+                            if (taskTxt.isNotBlank()) {
+                                subCard.addView(label(taskTxt, 11.5f, ui.inkSoft).apply {
+                                    maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, 0)
+                                })
+                            }
+                            if (sumTxt.isNotBlank()) {
+                                val sumView = label(sumTxt, 12f, if (okSub) ui.ink else ui.error).apply {
+                                    setPadding(0, dp(6), 0, 0)
+                                    setTextIsSelectable(true)
+                                    maxLines = 4
+                                    ellipsize = TextUtils.TruncateAt.END
+                                }
+                                subCard.addView(sumView)
+                                if (sumTxt.length > 220) {
+                                    var expandedSum = false
+                                    val toggleSum = label("Voir la synthèse complète ›", 11.5f, ui.clay, bold = true).apply {
+                                        minimumHeight = dp(40)
+                                        gravity = Gravity.CENTER_VERTICAL
+                                    }
+                                    a11y(toggleSum, "Afficher toute la synthèse") {
+                                        expandedSum = !expandedSum
+                                        sumView.maxLines = if (expandedSum) Int.MAX_VALUE else 4
+                                        toggleSum.text = if (expandedSum) "‹ Réduire" else "Voir la synthèse complète ›"
+                                    }
+                                    subCard.addView(toggleSum)
+                                }
+                            }
+                            output.addView(subCard, LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                        }
+                    }
+                }
+
                 fun block(heading: String, value: String) {
                     val headRow = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
                     headRow.addView(label(heading.uppercase(), 10f, ui.muted, bold = true).apply { letterSpacing = 0.08f }, LayoutParams(0, -2, 1f))
