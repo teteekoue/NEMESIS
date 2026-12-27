@@ -125,6 +125,36 @@ Le premier build signé avec la clé persistante ne pourra pas s'installer
 par-dessus un build éphémère précédent : une désinstallation de l'ancien
 APK de test sera nécessaire (sans supprimer `/sdcard/Nemesis`).
 
+## Validation du 2026-12-27 (run 52116633408, commit 607c660, beta.22/code 27) — preuves hôte
+
+CI ARM-only verte (host checks + build armeabi-v7a). Artefact
+`nemesis-32bit-armeabi-v7a` id 17978897732. Aucune release créée.
+
+Correctif beta.22 (le crash post-installation persistait sur ARM32 réel
+après beta.20/beta.21) : inversion de la confiance dans
+`_bootstrap_tools`. Les **preuves système de fichiers du rootfs extrait**
+(`_host_toolchain_proofs` : binaires présents via lstat, base paquets
+apk/dpkg (bash/git/python3/nodejs/npm/sudo), `/etc/hostname`, entrée
+`nemesis` dans `/etc/passwd`, `/etc/sudoers.d/90-nemesis`) sont désormais
+le gate principal — aucune exécution guest ne peut les faire échouer.
+Conséquences :
+
+- rootfs déjà complet en reprise : **aucune commande guest relancée** ;
+- commande paquets morte en 139/timeout/OSError après le travail :
+  acceptée si les preuves hôte sont complètes ;
+- contrôles d'exécution guest conservés en repli seulement si les
+  fichiers ne prouvent pas tout (acceptés sur la sortie, comme avant) ;
+- `_run_guest`/`_verify_run` encapsulent `OSError` en (127, message) ;
+  seed CA best-effort (symlink remplacé).
+
+Tests ajoutés/simulations locales : preuves hôte (dont symlink absolu
+guest), zéro appel guest si rootfs complet, 139 paquets accepté,
+OSError PRoot encapsulée, vérifications guest en OSError permanente →
+RuntimeError propre listant les preuves manquantes. Suite
+`test_mobile_agent` : 73 tests, 3 échecs préexistants sans rapport ;
+suites CI 12/12. Reste le retest physique ARM32 (désinstaller l'ancien
+APK de test, signature éphémère ; `/sdcard/Nemesis` intact).
+
 ## Validation du 2026-12-27 (run 52113373613, commit 7c7d56f, beta.21/code 26) — ARM-only
 
 Pipeline réduite à **armeabi-v7a** (x86 gelé/stable, plus de leg x86 ni de
