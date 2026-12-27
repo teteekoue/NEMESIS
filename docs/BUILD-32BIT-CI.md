@@ -125,6 +125,34 @@ Le premier build signé avec la clé persistante ne pourra pas s'installer
 par-dessus un build éphémère précédent : une désinstallation de l'ancien
 APK de test sera nécessaire (sans supprimer `/sdcard/Nemesis`).
 
+## Validation du 2026-12-27 (run 52113373613, commit 7c7d56f, beta.21/code 26) — ARM-only
+
+Pipeline réduite à **armeabi-v7a** (x86 gelé/stable, plus de leg x86 ni de
+job émulateur) : host checks + build armeabi-v7a verts en ~4 min. Artefact
+`nemesis-32bit-armeabi-v7a` id 17977479658. Aucune release créée.
+
+Correctifs beta.21 (appareil ARM32 réel) : le journal montrait que
+l'ancienne vérification combinée tournait encore (fragment `JS_OK` dans
+la sortie du check requis, `python3` segfaulté en 4e processus) malgré
+la beta.20 — copie Python Chaquopy potentiellement périmée après mise à
+jour, ou ancien build toujours en place. Défenses ajoutées :
+
+- vérifications requises post-installation transformées en **preuves par
+  la sortie** isolées (outils via la sortie de `command -v`, hostname via
+  `cat`, compte via `id`), acceptées même si le processus segfault (139)
+  après avoir imprimé le résultat, 3 tentatives chacune ; seul l'absence
+  de preuve échoue. L'exécution guest python/node reste consultative.
+- au démarrage, les sources Python de l'app sont **recopiées depuis les
+  assets de l'APK installé** vers l'extraction Chaquopy (`__pycache__`
+  supprimés), avant `Python.start` : une mise à jour ne peut plus
+  exécuter un ancien code Python extrait.
+
+Tests hôte : suites ciblées 17/17 ; `test_mobile_agent` 69 tests avec les
+3 échecs préexistants sans rapport. Retest physique ARM32 requis :
+désinstaller l'ancien APK de test (signature éphémère différente ; ne pas
+supprimer `/sdcard/Nemesis`), installer la beta.21, relancer l'installation
+Alpine.
+
 ## Validation du 2026-12-27 (run 52110877764, commit cf9b477, beta.20/code 25)
 
 CI complète verte : host checks, build `armeabi-v7a`, build `x86` et
