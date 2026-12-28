@@ -5,6 +5,9 @@ import android.os.PowerManager
 import com.chaquo.python.Python
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /** Not owned by an Activity: navigation, backgrounding and recreation don't cancel the job. */
 object JobRunner {
@@ -52,11 +55,27 @@ object JobRunner {
             } catch (e: Exception) { lastError = if(route.engine==InferenceStore.TH || InferenceStore.isCustom(route.engine)) "Requête API impossible. Vérifiez l’URL, la clé et les réglages du provider." else e.message ?: "Erreur pendant la tâche" }
             finally {
                 if(notifyCompletion) AppTaskNotifications.completed(context.applicationContext,id,lastError==null)
+                ComputerUseOverlay.markJobFinished(context.applicationContext, lastError == null, lastError)
                 if (lock.isHeld) lock.release()
                 val error=lastError
                 val callbacks = synchronized(this) {
                     preview = null; busySession = null
                     idleCallbacks.toList().also { idleCallbacks.clear() }
+                }
+                if (error == null && NemesisAuthManager.currentUser() != null) {
+                    try {
+                        val exportRaw = Python.getInstance().getModule("mobile_agent").callAttr("cloud_export_session", id).toString()
+                        val exportObj = JSONObject(exportRaw)
+                        if (exportObj.optBoolean("ok")) {
+                            val sessionObj = exportObj.optJSONObject("session")
+                            if (sessionObj != null) {
+                                val appCtx = context.applicationContext
+                                CoroutineScope(Dispatchers.IO).launch {
+                                    try { NemesisCloudRepository(appCtx).backupSingleSession(sessionObj) } catch (_: Throwable) {}
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {}
                 }
                 main.post { RuntimeUse.changed() }
                 callbacks.forEach { callback -> main.post { callback() } }

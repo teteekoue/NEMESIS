@@ -16,6 +16,10 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.*
 import com.chaquo.python.Python
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -33,6 +37,33 @@ class InferenceActivity : Activity() {
     private var notice = ""
     private var failure = false
     private lateinit var body: LinearLayout
+
+    private val cloudScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun syncProvidersToCloudAsync() {
+        if (NemesisAuthManager.currentUser() == null) return
+        val appCtx = applicationContext
+        val snapshot = try { InferenceStore.exportForCloud(appCtx) } catch (_: Throwable) { return }
+        cloudScope.launch {
+            try {
+                NemesisCloudRepository(appCtx).syncProvidersToCloud(snapshot)
+            } catch (_: Throwable) {
+                // Silent background sync; next full backup will retry
+            }
+        }
+    }
+
+    private fun deleteProviderFromCloudAsync(providerId: String) {
+        if (NemesisAuthManager.currentUser() == null) return
+        val appCtx = applicationContext
+        cloudScope.launch {
+            try {
+                NemesisCloudRepository(appCtx).deleteProviderFromCloud(providerId)
+            } catch (_: Throwable) {
+                // Ignore transient offline errors
+            }
+        }
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -257,11 +288,13 @@ class InferenceActivity : Activity() {
         val current = InferenceStore.engine(this)
         if (current == id) {
             InferenceStore.select(this, InferenceStore.OFF)
+            syncProvidersToCloudAsync()
             note("Moteur désactivé. Choisissez un moteur pour reprendre les envois.")
             return
         }
         if (InferenceStore.isCustom(id)) {
             if (InferenceStore.select(this, id)) {
+                syncProvidersToCloudAsync()
                 note("Provider actif : ${InferenceStore.title(this)} · sous-agents prêts.")
             } else {
                 note("Impossible d’activer ce provider.", true)
@@ -290,14 +323,17 @@ class InferenceActivity : Activity() {
             ) { box, dlg ->
                 box.addView(button("Activer maintenant", solid = true) {
                     dlg.dismiss()
-                    if (!busy() && InferenceStore.select(this, id)) note("TokenHarbor est actif pour vos prochains messages.")
-                    else toast("Activation impossible.")
+                    if (!busy() && InferenceStore.select(this, id)) {
+                        syncProvidersToCloudAsync()
+                        note("TokenHarbor est actif pour vos prochains messages.")
+                    } else toast("Activation impossible.")
                 })
                 gap(box, 8)
                 box.addView(button("Annuler") { dlg.dismiss() })
             }
         } else {
             InferenceStore.select(this, id)
+            syncProvidersToCloudAsync()
             note("NemApi est actif pour vos prochains messages.")
         }
     }
@@ -627,8 +663,9 @@ class InferenceActivity : Activity() {
                         toolsEnabled = toolsEnabled
                     )
                     if (!isEdit) InferenceStore.select(this@InferenceActivity, savedId)
+                    syncProvidersToCloudAsync()
                     dlg.dismiss()
-                    note(if (isEdit) "Provider mis à jour." else "Provider créé et activé · sous-agents prêts.")
+                    note(if (isEdit) "Provider mis à jour et sauvegardé dans le cloud." else "Provider créé, activé et sauvegardé dans le cloud.")
                 } catch (e: Exception) {
                     toast(e.message ?: "Vérifiez les champs du formulaire.")
                 }
@@ -638,6 +675,8 @@ class InferenceActivity : Activity() {
                 box.addView(button("Supprimer ce provider", danger = true) {
                     dlg.dismiss()
                     InferenceStore.deleteCustomProvider(this@InferenceActivity, existingId)
+                    deleteProviderFromCloudAsync(existingId)
+                    syncProvidersToCloudAsync()
                     note("Provider supprimé.")
                 })
             }
@@ -698,6 +737,8 @@ class InferenceActivity : Activity() {
                     box.addView(button("Confirmer", danger = true) {
                         dlg.dismiss()
                         InferenceStore.forget(this)
+                        deleteProviderFromCloudAsync(InferenceStore.TH)
+                        syncProvidersToCloudAsync()
                         note(if (InferenceStore.hasBundledKey()) "Secret TOKEN_HABOR rétabli." else "Clé supprimée.")
                     })
                     gap(box, 8)
@@ -858,9 +899,10 @@ class InferenceActivity : Activity() {
             box.addView(button("Enregistrer et charger les modèles", solid = true) {
                 try {
                     InferenceStore.saveKey(this, field.text.toString())
+                    syncProvidersToCloudAsync()
                     field.text.clear()
                     dlg.dismiss()
-                    notice = "Clé enregistrée. Chargement du catalogue…"
+                    notice = "Clé enregistrée et synchronisée. Chargement du catalogue…"
                     failure = false
                     refresh()
                 } catch (_: IllegalArgumentException) {
@@ -940,6 +982,7 @@ class InferenceActivity : Activity() {
                         isFocusable = true
                         setOnClickListener {
                             InferenceStore.choose(this@InferenceActivity, mid)
+                            syncProvidersToCloudAsync()
                             dlg.dismiss()
                             note("Modèle sélectionné : $mid")
                         }

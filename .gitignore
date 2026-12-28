@@ -25,3 +25,4 @@ debug.keystore
 
 # Local signing backup (generated key — NEVER commit)
 nemesis-signing-backup/
+*-debug.log

@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "872917480104",
+    "project_id": "nemesis-e0be2",
+    "storage_bucket": "nemesis-e0be2.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:872917480104:android:7cc1c1261c167cc456c89d",
+        "android_client_info": {
+          "package_name": "com.nemesis.apk"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "872917480104-benqbooeeqva1c0c967a8vstavt2n20m.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDZ3BSWlyBnyBWfEdrChgTUoruIWOIprZk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "872917480104-benqbooeeqva1c0c967a8vstavt2n20m.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

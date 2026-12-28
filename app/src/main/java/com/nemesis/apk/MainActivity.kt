@@ -35,6 +35,13 @@ import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.common.api.ApiException
+import androidx.credentials.CredentialManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : Activity() {
     private val white get() = StudioDesign.surface
@@ -99,8 +106,40 @@ class MainActivity : Activity() {
     private var refreshMicUi: ((Boolean) -> Unit)? = null
     private val speakRefreshers = mutableMapOf<Long, (Long?) -> Unit>()
     private var pendingExportFile: Pair<File, ConversationExporter.Format>? = null
+    private var pendingStudioDownload: NotebookStudioViewer.ExportBundle? = null
+    private val pendingDraftConnectors = mutableSetOf<String>()
     private val reqMic = 309
     private val reqExportDoc = 310
+    private val reqStudioDownload = 311
+    private val authScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val credentialManager by lazy { CredentialManager.create(this) }
+    private val cloudRepo by lazy { NemesisCloudRepository(this) }
+    private var autoSignInAttempted = false
+    private var tokenHarborAutoConnecting = false
+    private var tokenHarborAutoConnectAttempted = false
+    private var authLoading = false
+    private var authError: String? = null
+    private var syncBusy = false
+    private var lastSyncSummary = ""
+    private var pendingLaunchState: Bundle? = null
+    private var deviceWatchJob: kotlinx.coroutines.Job? = null
+    private var devicesListJob: kotlinx.coroutines.Job? = null
+    private var connectedDevices: List<CloudDeviceSession> = emptyList()
+    private var connectedDevicesCount: Int = 0
+    private var devicesLoading: Boolean = false
+    private var deviceWasConfirmedActive: Boolean = false
+    private var currentSettingsCategory: String = ""
+    private var artifactsTab: String = "artifacts"
+    private var artifactFilter: String = "all"
+    private var artifactQuery: String = ""
+    private var currentNotebookId: String? = null
+    private var currentNotebookTab: String = "sources"
+    private var pendingNotebookFileTarget: String? = null
+    // TEMP_LOCAL_TEST_AUTH: remove before final release
+    private fun isLocalTestAuth(): Boolean = getSharedPreferences("temp_local_test_auth", MODE_PRIVATE).getBoolean("active", false)
+    private fun setLocalTestAuth(active: Boolean) {
+        getSharedPreferences("temp_local_test_auth", MODE_PRIVATE).edit().putBoolean("active", active).apply()
+    }
     private val py get() = Python.getInstance().getModule("mobile_agent")
     private fun dp(v: Int) = (v * resources.displayMetrics.density + .5f).toInt()
     private fun isWideLayout() = resources.configuration.screenWidthDp >= 840
@@ -150,6 +189,10 @@ class MainActivity : Activity() {
         try {
             val g = JSONObject(py.callAttr("connector_status", "google_workspace").toString())
             if (g.optBoolean("configured")) count++
+        } catch (_: Throwable) {}
+        try {
+            val gh = JSONObject(py.callAttr("connector_status", "github").toString())
+            if (gh.optBoolean("configured")) count++
         } catch (_: Throwable) {}
         try {
             count += JSONArray(py.callAttr("mcp_servers").toString()).length()
@@ -332,7 +375,7 @@ class MainActivity : Activity() {
             }
             if (!busy) configureStorage()
             try {
-                SshBridge.init(this); AndroidComputerBridge.init(this); McpSecretBridge.init(this); GoogleWorkspaceBridge.init(this)
+                SshBridge.init(this); AndroidComputerBridge.init(this); McpSecretBridge.init(this); GoogleWorkspaceBridge.init(this); GitHubBridge.init(this)
             } catch (t: Throwable) {
                 android.util.Log.w("NEMESIS-INIT", "Bridges init warning", t)
             }
@@ -404,7 +447,75 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun launchInitialScreen(saved: Bundle?) {
+    private fun showAuthScreen(saved: Bundle? = null) {
+        if (saved != null) pendingLaunchState = saved
+        screen = "auth"
+        currentSession = null
+        drawer = null
+        sidebarView = null
+        StudioDesign.applySystemBars(this, canvas, canvas)
+        val view = AuthScreenView.build(
+            context = this,
+            isLoading = authLoading,
+            errorMessage = authError,
+            onGoogleClick = {
+                authError = null
+                authLoading = true
+                showAuthScreen()
+                NemesisAuthManager.signInWithGoogle(
+                    context = this,
+                    credentialManager = credentialManager,
+                    scope = authScope,
+                    onAuthSuccess = {
+                        authLoading = false
+                        authError = null
+                        val user = NemesisAuthManager.currentUser()
+                        if (user == null) {
+                            authError = "Connexion Google non confirmée. Réessayez."
+                            showAuthScreen()
+                            return@signInWithGoogle
+                        }
+                        if (StudioDesign.userName.isBlank() && !user.displayName.isNullOrBlank()) {
+                            StudioDesign.saveProfile(this, user.displayName.orEmpty(), StudioDesign.userRole, StudioDesign.userBio, StudioDesign.responseStyle)
+                        }
+                        enterAppAfterAuth(pendingLaunchState)
+                        pendingLaunchState = null
+                        syncRestoreFromCloud(silent = true)
+                    },
+                    onAuthError = { msg ->
+                        authLoading = false
+                        authError = msg
+                        showAuthScreen()
+                    },
+                    onAuthCancelled = {
+                        authLoading = false
+                        authError = "Connexion Google annulée. Choisissez un compte pour continuer."
+                        showAuthScreen()
+                    }
+                )
+            },
+            onToggleTheme = {
+                StudioDesign.setDarkMode(this, !StudioDesign.isDark)
+                markdown = buildMarkdown()
+                showAuthScreen()
+            },
+            // TEMP_LOCAL_TEST_AUTH: remove before final release
+            onLocalTestClick = {
+                authLoading = false
+                authError = null
+                setLocalTestAuth(true)
+                if (StudioDesign.userName.isBlank()) {
+                    StudioDesign.saveProfile(this, "Étudiant Local", "Mode test local", "", StudioDesign.responseStyle)
+                }
+                toast("Mode test local activé (sans compte Google)")
+                enterAppAfterAuth(pendingLaunchState)
+                pendingLaunchState = null
+            }
+        )
+        setContentView(view)
+    }
+
+    private fun enterAppAfterAuth(saved: Bundle?) {
         val id = saved?.getString("session") ?: intent?.getStringExtra(AutomationExecutionService.EXTRA_SESSION)
         if (id != null && saved?.containsKey("followEnd") == true) {
             historyVisible[id] = saved.getInt("historyCount", 20)
@@ -420,6 +531,294 @@ class MainActivity : Activity() {
             showHome(mode, project)
         }
         try { py.callAttr("automation_reschedule_all") } catch (_: Throwable) { }
+        registerDeviceAndWatch()
+        autoConnectTokenHarborSecret()
+    }
+
+    private fun autoConnectTokenHarborSecret(forceRefresh: Boolean = false) {
+        if (!pythonReady || tokenHarborAutoConnecting) return
+        val appCtx = applicationContext
+        if (!InferenceStore.hasBundledKey()) return
+        val curEng = InferenceStore.engine(appCtx)
+        val alreadyReady = curEng == InferenceStore.TH && InferenceStore.selected(appCtx).isNotBlank() && InferenceStore.models(appCtx).length() > 0
+        if (!forceRefresh && (alreadyReady || tokenHarborAutoConnectAttempted)) return
+        if (!forceRefresh && InferenceStore.engineExplicitlyChosen(appCtx) && curEng != InferenceStore.TH && curEng != InferenceStore.OFF) return
+        tokenHarborAutoConnectAttempted = true
+        tokenHarborAutoConnecting = true
+        val rev = InferenceStore.revision(appCtx)
+        Thread {
+            val ans = try {
+                val key = InferenceStore.readTokenHarborKey(appCtx, rev)
+                JSONObject(Python.getInstance().getModule("providers.tokenharbor").callAttr("catalog_json", key).toString())
+            } catch (e: Throwable) {
+                JSONObject().put("ok", false).put("error", e.message ?: "Connexion TokenHarbor impossible.")
+            }
+            runOnUiThread {
+                tokenHarborAutoConnecting = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val models = ans.optJSONArray("models")
+                if (ans.optBoolean("ok") && models != null && models.length() > 0) {
+                    val cached = InferenceStore.cache(appCtx, rev, models)
+                    if (cached) {
+                        val shouldSwitch = forceRefresh || !InferenceStore.engineExplicitlyChosen(appCtx) ||
+                            InferenceStore.engine(appCtx) == InferenceStore.NEM || InferenceStore.engine(appCtx) == InferenceStore.OFF
+                        if (shouldSwitch) {
+                            InferenceStore.select(appCtx, InferenceStore.TH, explicit = false)
+                        }
+                        val chosen = InferenceStore.selected(appCtx)
+                        if (screen == "study" || screen == "notebook" || screen == "settings" || screen == "settings_cat" || screen == "home" || (screen == "chat" && currentSession == null)) {
+                            refreshCurrentScreen()
+                        }
+                        if (shouldSwitch && chosen.isNotBlank()) {
+                            toast("TokenHarbor connecté · ${InferenceStore.shortModelName(chosen)}")
+                        }
+                    }
+                } else {
+                    val err = ans.optString("error")
+                    if (err.isNotBlank()) {
+                        android.util.Log.w("NEMESIS-TH", "Auto-connect TokenHarbor: $err")
+                        if (forceRefresh || curEng == InferenceStore.TH || screen == "study" || screen == "notebook") {
+                            toast(err)
+                        }
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun stopDeviceWatchers() {
+        deviceWatchJob?.cancel()
+        deviceWatchJob = null
+        devicesListJob?.cancel()
+        devicesListJob = null
+        deviceWasConfirmedActive = false
+    }
+
+    private fun registerDeviceAndWatch() {
+        if (NemesisAuthManager.currentUser() == null) return
+        stopDeviceWatchers()
+        val appCtx = applicationContext
+        deviceWatchJob = authScope.launch {
+            withContext(Dispatchers.IO) {
+                cloudRepo.registerOrTouchCurrentDevice(appCtx)
+            }.onSuccess {
+                deviceWasConfirmedActive = true
+            }
+            try {
+                cloudRepo.observeCurrentDevice(appCtx).collect { session ->
+                    if (isFinishing || isDestroyed) return@collect
+                    if (session?.status == "revoked" && deviceWasConfirmedActive) {
+                        stopDeviceWatchers()
+                        toast("Cet appareil a été déconnecté depuis un autre appareil.")
+                        NemesisAuthManager.signOut(credentialManager, authScope) {
+                            lastSyncSummary = ""
+                            connectedDevices = emptyList()
+                            connectedDevicesCount = 0
+                            if (!isFinishing && !isDestroyed) showAuthScreen()
+                        }
+                    } else if (session?.status == "active") {
+                        deviceWasConfirmedActive = true
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Keep app usable when offline
+            }
+        }
+        devicesListJob = authScope.launch {
+            try {
+                cloudRepo.observeDevices().collect { list ->
+                    if (isFinishing || isDestroyed) return@collect
+                    connectedDevices = list
+                    connectedDevicesCount = list.count { it.status == "active" }
+                    devicesLoading = false
+                    if (screen == "devices") showConnectedDevices()
+                    else if (screen == "settings") showSettings()
+                    else if (screen == "settings_cat" && currentSettingsCategory == "account") showSettingsCategory("account")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                devicesLoading = false
+            }
+        }
+    }
+
+    private fun performSignOut(revokeRemoteDevice: Boolean = true) {
+        if (busy) {
+            toast("Attendez la fin de la tâche en cours.")
+            return
+        }
+        if (NemesisAuthManager.currentUser() == null && isLocalTestAuth()) {
+            setLocalTestAuth(false)
+            lastSyncSummary = ""
+            connectedDevices = emptyList()
+            connectedDevicesCount = 0
+            showAuthScreen()
+            return
+        }
+        stopDeviceWatchers()
+        val currentDevId = DeviceIdentity.id(this)
+        authScope.launch {
+            if (revokeRemoteDevice && NemesisAuthManager.currentUser() != null) {
+                withContext(Dispatchers.IO) {
+                    try { cloudRepo.revokeDevice(currentDevId) } catch (_: Throwable) {}
+                }
+            }
+            NemesisAuthManager.signOut(credentialManager, authScope) {
+                setLocalTestAuth(false)
+                lastSyncSummary = ""
+                connectedDevices = emptyList()
+                connectedDevicesCount = 0
+                if (!isFinishing && !isDestroyed) showAuthScreen()
+            }
+        }
+    }
+
+    private fun syncProfileToCloud() {
+        if (NemesisAuthManager.currentUser() == null || !pythonReady) return
+        val prefs = try { JSONObject(py.callAttr("get_preferences").toString()) } catch (_: Exception) { JSONObject() }
+        val customInstructions = prefs.optString("custom_instructions", "")
+        val memoryEnabled = prefs.optBoolean("memory_enabled", true)
+        authScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                cloudRepo.saveProfileAndPreferences(
+                    displayName = StudioDesign.userName.ifBlank { NemesisAuthManager.currentUser()?.displayName.orEmpty() },
+                    role = StudioDesign.userRole,
+                    bio = StudioDesign.userBio,
+                    responseStyle = StudioDesign.responseStyle,
+                    darkMode = StudioDesign.isDark,
+                    serifResponses = StudioDesign.serifResponses,
+                    memoryEnabled = memoryEnabled,
+                    customInstructions = customInstructions
+                )
+            }
+            if (res.isSuccess) {
+                val timeStr = android.text.format.DateFormat.format("HH:mm", System.currentTimeMillis())
+                lastSyncSummary = "Synchronisé à $timeStr"
+            }
+        }
+    }
+
+    private fun syncBackupAllToCloud() {
+        if (NemesisAuthManager.currentUser() == null || !pythonReady || syncBusy) return
+        syncBusy = true
+        toast("Sauvegarde cloud en cours…")
+        if (screen == "settings") showSettings()
+        else if (screen == "settings_cat" && currentSettingsCategory == "account") showSettingsCategory("account")
+        authScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val bundle = try { py.callAttr("cloud_export_bundle").toString() } catch (e: Exception) { return@withContext Result.failure<CloudBackupSummary>(e) }
+                cloudRepo.backupAllFromLocal(this@MainActivity, bundle)
+            }
+            syncBusy = false
+            res.onSuccess { s ->
+                val timeStr = android.text.format.DateFormat.format("HH:mm", System.currentTimeMillis())
+                val provNote = if (s.providersCount > 0) " · ${s.providersCount} clé(s) API" else ""
+                lastSyncSummary = "${s.sessionsCount} disc. · ${s.memoriesCount} souv.$provNote · $timeStr"
+                toast("Sauvegarde réussie (${s.sessionsCount} disc., ${s.messagesCount} msg.${if (s.providersCount > 0) ", ${s.providersCount} provider(s)" else ""}).")
+            }.onFailure { err ->
+                toast("Sauvegarde impossible : ${err.localizedMessage ?: "erreur réseau"}")
+            }
+            if (!isFinishing && !isDestroyed) {
+                if (screen == "settings") showSettings()
+                else if (screen == "settings_cat" && currentSettingsCategory == "account") showSettingsCategory("account")
+            }
+        }
+    }
+
+    private fun syncRestoreFromCloud(silent: Boolean) {
+        if (NemesisAuthManager.currentUser() == null || !pythonReady || syncBusy) return
+        syncBusy = true
+        if (!silent) toast("Restauration depuis le cloud…")
+        if (!silent && screen == "settings") showSettings()
+        authScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val fetched = cloudRepo.fetchRestoreBundle(this@MainActivity)
+                if (fetched.isFailure) return@withContext Result.failure<Triple<CloudRestoreSummary, JSONObject, Int>>(fetched.exceptionOrNull()!!)
+                val summary = fetched.getOrThrow()
+                val importRaw = py.callAttr("cloud_import_bundle", summary.payloadJson).toString()
+                var restoredProviders = 0
+                try {
+                    val provFetch = cloudRepo.fetchProvidersFromCloud()
+                    if (provFetch.isSuccess) {
+                        restoredProviders = InferenceStore.importFromCloud(this@MainActivity, provFetch.getOrThrow())
+                    }
+                } catch (_: Throwable) {
+                    // Keep core restore successful even if a provider key cannot be re-sealed
+                }
+                Result.success(Triple(summary, JSONObject(importRaw), restoredProviders))
+            }
+            syncBusy = false
+            res.onSuccess { (summary, imported, restoredProviders) ->
+                val addedSessions = imported.optInt("restored_sessions", 0)
+                val addedMessages = imported.optInt("restored_messages", 0)
+                val addedMemories = imported.optInt("restored_memories", 0)
+                val addedProjects = imported.optInt("restored_projects", 0)
+                val totalAdded = addedSessions + addedMessages + addedMemories + addedProjects + restoredProviders
+                val timeStr = android.text.format.DateFormat.format("HH:mm", System.currentTimeMillis())
+                lastSyncSummary = "Synchronisé à $timeStr"
+                if (totalAdded > 0) {
+                    val parts = mutableListOf<String>()
+                    if (addedSessions > 0) parts.add("$addedSessions disc.")
+                    if (addedMessages > 0) parts.add("$addedMessages msg.")
+                    if (addedMemories > 0) parts.add("$addedMemories souv.")
+                    if (addedProjects > 0) parts.add("$addedProjects proj.")
+                    if (restoredProviders > 0) parts.add("$restoredProviders clé(s) API")
+                    toast("Restauré : ${parts.joinToString(", ")}")
+                    if (screen == "home" || screen == "settings") refreshCurrentScreen()
+                } else if (!silent) {
+                    toast(if (summary.sessionsCount == 0 && summary.memoriesCount == 0) "Aucune sauvegarde cloud trouvée pour ce compte." else "Vos données sont déjà à jour.")
+                }
+                if (summary.sessionsCount == 0 && summary.memoriesCount == 0 && silent) {
+                    syncProfileToCloud()
+                }
+            }.onFailure { err ->
+                if (!silent) toast("Restauration impossible : ${err.localizedMessage ?: "erreur réseau"}")
+            }
+            if (!isFinishing && !isDestroyed) {
+                if (screen == "settings") showSettings()
+                else if (screen == "settings_cat" && currentSettingsCategory == "account") showSettingsCategory("account")
+            }
+        }
+    }
+
+    private fun deleteSessionFromCloud(sessionId: String) {
+        if (NemesisAuthManager.currentUser() == null) return
+        authScope.launch {
+            withContext(Dispatchers.IO) { cloudRepo.deleteConversation(sessionId) }
+        }
+    }
+
+    private fun launchInitialScreen(saved: Bundle?) {
+        // TEMP_LOCAL_TEST_AUTH: allow entering app directly during local testing without Google Sign-In
+        if (NemesisAuthManager.currentUser() == null && isLocalTestAuth()) {
+            enterAppAfterAuth(saved)
+            return
+        }
+        if (NemesisAuthManager.currentUser() == null) {
+            showAuthScreen(saved)
+            if (!autoSignInAttempted) {
+                autoSignInAttempted = true
+                NemesisAuthManager.attemptAutoSignIn(
+                    context = this,
+                    credentialManager = credentialManager,
+                    scope = authScope,
+                    onAuthSuccess = {
+                        if (!isFinishing && !isDestroyed && screen == "auth") {
+                            enterAppAfterAuth(pendingLaunchState)
+                            pendingLaunchState = null
+                            syncRestoreFromCloud(silent = true)
+                        }
+                    },
+                    onUnauthenticated = { /* Stay on AuthScreenView with interactive Google button */ }
+                )
+            }
+            return
+        }
+        enterAppAfterAuth(saved)
+        syncRestoreFromCloud(silent = true)
     }
 
     override fun onCreate(saved: Bundle?) {
@@ -556,10 +955,17 @@ class MainActivity : Activity() {
     }
     override fun onResume() {
         super.onResume()
+        ComputerUseOverlay.markAppForeground(true)
         webHost?.let { try { com.nemap.android.web.WebViewHost.bindContainer(it) } catch (_: Throwable) {} }
         if (pythonReady) currentSession?.let { if (screen == "chat") showChat(it) }
     }
+    override fun onPause() {
+        ComputerUseOverlay.markAppForeground(false)
+        super.onPause()
+    }
     override fun onDestroy() {
+        stopDeviceWatchers()
+        authScope.cancel()
         voice?.shutdown()
         voice = null
         PreviewBridge.clear(this)
@@ -570,7 +976,19 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
     @Deprecated("Deprecated in Java") override fun onBackPressed() {
-        when{drawer!=null->closeDrawer();screen=="error"->super.onBackPressed();screen=="memory"->showSettings();screen=="project"->showProjects();screen=="chat" && currentProjectId!=null->showProject(currentProjectId!!);screen=="chat" && currentSession==null->super.onBackPressed();else->showHome(newConversationMode)}
+        when {
+            drawer != null -> closeDrawer()
+            screen == "auth" -> super.onBackPressed()
+            screen == "error" -> super.onBackPressed()
+            screen == "devices" -> showSettingsCategory("account")
+            screen == "memory" -> showSettingsCategory("memory")
+            screen == "settings_cat" -> showSettings()
+            screen == "notebook" -> showStudyHub()
+            screen == "project" -> showProjects()
+            screen == "chat" && currentProjectId != null -> showProject(currentProjectId!!)
+            screen == "chat" && currentSession == null -> super.onBackPressed()
+            else -> showHome(newConversationMode)
+        }
     }
     private fun shape(fill: Int, radius: Int = 16, border: Int? = null) = StudioDesign.rounded(this, fill, radius, border)
     private fun label(s: String, size: Float = 15f, color: Int = strong, bold: Boolean = false) = TextView(this).apply {
@@ -670,6 +1088,11 @@ class MainActivity : Activity() {
             setContentView(frame)
             try { com.nemap.android.web.WebViewHost.bindContainer(web) } catch (_: Throwable) {}
         }
+        val contentParent = findViewById<android.view.ViewGroup>(android.R.id.content)
+        if (contentParent != null && (contentParent.childCount == 0 || contentParent.getChildAt(0) !== h)) {
+            (h.parent as? android.view.ViewGroup)?.removeView(h)
+            setContentView(h)
+        }
         h.setBackgroundColor(canvas)
         if (::root.isInitialized) h.removeView(root)
         while (h.childCount > 1) h.removeViewAt(h.childCount - 1)
@@ -685,7 +1108,13 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(4))
             setBackgroundColor(canvas); minimumHeight = dp(58)
         }
-        if (!isWideLayout() && screen != "error") row.addView(iconButton("menu", "Ouvrir le menu", strong) { openDrawer() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        when (screen) {
+            "settings_cat" -> row.addView(iconButton("left", "Retour aux paramètres", strong) { showSettings() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            "devices" -> row.addView(iconButton("left", "Retour à Compte et sécurité", strong) { showSettingsCategory("account") }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            "memory" -> row.addView(iconButton("left", "Retour à Mémoire et personnalisation", strong) { showSettingsCategory("memory") }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            "notebook" -> row.addView(iconButton("left", "Retour à Étude", strong) { showStudyHub() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            else -> if (!isWideLayout() && screen != "error") row.addView(iconButton("menu", "Ouvrir le menu", strong) { openDrawer() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        }
         val isHomeDraft = screen == "chat" && currentSession == null
         val texts = column().apply {
             setPadding(dp(6), 0, dp(6), 0)
@@ -719,6 +1148,11 @@ class MainActivity : Activity() {
         }
         val end = if (isHomeDraft) {
             iconButton("settings", "Paramètres", muted) { showSettings() }
+        } else if (screen == "notebook" && currentNotebookId != null) {
+            iconButton("more", "Options du notebook", strong) {
+                val nbObj = try { JSONObject(py.callAttr("notebook_get", currentNotebookId!!).toString()).optJSONObject("notebook") } catch (_: Throwable) { null }
+                if (nbObj != null) notebookOptionsSheet(nbObj)
+            }
         } else {
             iconButton("new", "Nouvelle discussion", strong) { showHome(newConversationMode, if (screen == "chat") currentProjectId else null) }
         }
@@ -732,8 +1166,9 @@ class MainActivity : Activity() {
         for ((key, title, glyph) in listOf(
             Triple("agent", "Agent", "agent"),
             Triple("code", "Code", "code"),
+            Triple("study", "Étude", "graduation"),
             Triple("projects", "Projets", "projects"),
-            Triple("files", "Fichiers", "files")
+            Triple("files", "Artefacts", "layers")
         )) {
             val active = key == selected
             val c = if (active) primary else muted
@@ -745,13 +1180,14 @@ class MainActivity : Activity() {
                 if (active) background = shape(pale, 99)
                 addView(icon(glyph, c), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
             }
-            cell.addView(mark, LinearLayout.LayoutParams(dp(50), dp(30)))
+            cell.addView(mark, LinearLayout.LayoutParams(dp(44), dp(30)))
             cell.addView(gap(2))
-            cell.addView(label(title, 11f, c, active).apply { gravity = Gravity.CENTER })
+            cell.addView(label(title, 10.5f, c, active).apply { gravity = Gravity.CENTER; maxLines = 1 })
             cell.setOnClickListener {
                 when (key) {
                     "agent" -> showHome("work")
                     "code" -> showHome("code")
+                    "study" -> showStudyHub()
                     "projects" -> showProjects()
                     else -> showFiles()
                 }
@@ -764,6 +1200,7 @@ class MainActivity : Activity() {
     private fun buildSidebar(overlay: Boolean): ConversationSidebar {
         val active = when (screen) {
             "project", "projects" -> "projects"
+            "notebook", "study" -> "study"
             "chat" -> if (currentProjectId != null) "projects" else if (currentMode == "code") "code" else "agent"
             else -> screen
         }
@@ -783,6 +1220,7 @@ class MainActivity : Activity() {
                 when (key) {
                     "agent" -> showHome("work")
                     "code" -> showHome("code")
+                    "study" -> showStudyHub()
                     "projects" -> showProjects()
                     "new" -> showHome(if (currentProjectId == null) newConversationMode else "code", currentProjectId.takeIf { screen == "chat" || screen == "project" })
                     "files" -> showFiles()
@@ -857,11 +1295,15 @@ class MainActivity : Activity() {
     private fun refreshCurrentScreen() {
         when(screen) {
             "chat" -> currentSession?.let { showChat(it) } ?: showHome(newConversationMode,currentProjectId)
+            "study" -> showStudyHub()
+            "notebook" -> currentNotebookId?.let { showNotebook(it, currentNotebookTab) } ?: showStudyHub()
             "projects" -> showProjects()
             "project" -> currentProjectId?.let { showProject(it) } ?: showProjects()
             "automations" -> showAutomations()
             "connectors" -> showConnectors()
             "settings" -> showSettings()
+            "settings_cat" -> showSettingsCategory(currentSettingsCategory.ifBlank { "account" })
+            "devices" -> showConnectedDevices()
             "files" -> showFiles()
             else -> showHome(newConversationMode)
         }
@@ -1248,7 +1690,7 @@ class MainActivity : Activity() {
         sheet("Supprimer la discussion ?", "Seule la discussion sur cet appareil sera supprimée. Cette action ne supprime rien chez le fournisseur.") { body, dialog ->
             body.addView(action("Supprimer",danger,white) {
                 val result=try{JSONObject(py.callAttr("delete_session",id).toString())}catch(e:Exception){JSONObject().put("ok",false).put("error",e.message?:"Suppression impossible")}
-                if(result.optBoolean("ok")){dialog.dismiss();drafts.remove(id);if(currentSession==id)showHome()else refreshCurrentScreen()}
+                if(result.optBoolean("ok")){dialog.dismiss();drafts.remove(id);deleteSessionFromCloud(id);if(currentSession==id)showHome()else refreshCurrentScreen()}
                 else toast(result.optString("error","Suppression impossible"))
             }); body.addView(gap(8))
             body.addView(action("Annuler",Color.TRANSPARENT,muted) { dialog.dismiss() })
@@ -1794,6 +2236,19 @@ class MainActivity : Activity() {
         if (pending.isNotEmpty()) for (item in pending.toList()) {
             compose.addView(attachmentCard(item) { attachments[id]?.remove(item); File(item.optString("path")).delete(); showChat(id) }); compose.addView(gap(6))
         }
+        val mentionPanel = column().apply {
+            background = shape(white, 18, line)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            elevation = dp(6).toFloat()
+            visibility = View.GONE
+        }
+        val mentionScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(mentionPanel)
+        }
+        compose.addView(mentionScroll, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+
         val box = column().apply {
             background = shape(white, 24, line)
             setPadding(dp(8), dp(6), dp(8), dp(6))
@@ -1801,7 +2256,7 @@ class MainActivity : Activity() {
         }
         val input = EditText(this).apply {
             this.id = R.id.chat_input
-            hint = if (currentMode == "code") "Demandez du code ou une commande…" else "Demandez n’importe quoi à NEMESIS…"
+            hint = if (currentMode == "code") "Demandez du code… (@connecteur au début)" else "Demandez à NEMESIS… (@connecteur au début)"
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             textSize = 15.5f; typeface = StudioDesign.body; setTextColor(strong); setHintTextColor(muted); background = null
             setPadding(dp(12), dp(10), dp(12), dp(6)); minLines = 1; maxLines = if (short) 2 else 5; setText(drafts[id] ?: "")
@@ -1811,6 +2266,123 @@ class MainActivity : Activity() {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { drafts[id] = s?.toString() ?: "" }
                 override fun afterTextChanged(s: Editable?) {}
             })
+        }
+        fun activeAtToken(): Pair<Int, String>? {
+            val txt = input.text?.toString().orEmpty()
+            val cur = input.selectionStart.coerceIn(0, txt.length)
+            val firstNonSpace = txt.indexOfFirst { !it.isWhitespace() }
+            if (firstNonSpace < 0 || txt[firstNonSpace] != '@') return null
+            if (cur <= firstNonSpace) return null
+            var endOfToken = firstNonSpace + 1
+            while (endOfToken < txt.length && !txt[endOfToken].isWhitespace()) endOfToken++
+            if (cur > endOfToken) return null
+            val query = txt.substring(firstNonSpace + 1, cur)
+            if (query.length > 32) return null
+            return firstNonSpace to query
+        }
+        fun hideMentionPanel() {
+            mentionPanel.visibility = View.GONE
+            mentionScroll.visibility = View.GONE
+        }
+        fun refreshMentionPopup() {
+            val token = activeAtToken()
+            if (token == null || busy) { hideMentionPanel(); return }
+            val (atIdx, rawQuery) = token
+            val q = rawQuery.lowercase()
+            data class MentionItem(val handle: String, val title: String, val sub: String, val logo: String, val connectorKey: String?)
+            val items = mutableListOf<MentionItem>()
+            if (pythonReady) {
+                try {
+                    val g = JSONObject(py.callAttr("connector_status", "google_workspace").toString())
+                    if (g.optBoolean("configured")) {
+                        val acct = g.optString("account").ifBlank { "Gmail, Drive, Docs, Agenda" }
+                        items.add(MentionItem("google", "Google Workspace", acct, "google_workspace", "google_workspace"))
+                    }
+                } catch (_: Throwable) {}
+                try {
+                    val gh = JSONObject(py.callAttr("connector_status", "github").toString())
+                    if (gh.optBoolean("configured")) {
+                        val acct = gh.optString("account").ifBlank { "Dépôts, issues, code" }
+                        items.add(MentionItem("github", "GitHub", acct, "github", "github"))
+                    }
+                } catch (_: Throwable) {}
+                try {
+                    val mcps = JSONArray(py.callAttr("mcp_servers").toString())
+                    for (i in 0 until mcps.length()) {
+                        val m = mcps.optJSONObject(i) ?: continue
+                        val name = m.optString("name").trim()
+                        if (name.isEmpty()) continue
+                        val handle = name.lowercase().replace(Regex("[^a-z0-9_-]+"), "_").trim('_').ifBlank { "mcp" }
+                        items.add(MentionItem(handle, name, "Serveur MCP · ${m.optString("transport", "http")}", "mcp", null))
+                    }
+                } catch (_: Throwable) {}
+            }
+            val filtered = if (q.isEmpty()) items else items.filter {
+                it.handle.contains(q, true) || it.title.contains(q, true) || it.sub.contains(q, true)
+            }
+            mentionPanel.removeAllViews()
+            if (items.isEmpty()) {
+                mentionPanel.addView(LinearLayout(this).apply {
+                    gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48)
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    background = touch(Color.TRANSPARENT, 12)
+                    isClickable = true; isFocusable = true
+                    addView(icon("plug", muted), LinearLayout.LayoutParams(dp(18), dp(18)))
+                    addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(10), 1))
+                    addView(label("Aucun connecteur connecté · Ouvrir Connecteurs", 13f, primary, true), LinearLayout.LayoutParams(0, -2, 1f))
+                    setOnClickListener { hideMentionPanel(); showConnectors() }
+                })
+            } else if (filtered.isEmpty()) {
+                hideMentionPanel(); return
+            } else {
+                filtered.take(6).forEachIndexed { idx, item ->
+                    if (idx > 0) mentionPanel.addView(StudioDesign.divider(this, 10))
+                    val rowView = LinearLayout(this).apply {
+                        gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(52)
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = touch(Color.TRANSPARENT, 12)
+                        isClickable = true; isFocusable = true
+                        contentDescription = "Insérer @${item.handle}"
+                        addView(ConnectorLogo(this@MainActivity, item.logo), LinearLayout.LayoutParams(dp(30), dp(30)))
+                        addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(10), 1))
+                        addView(column().apply {
+                            addView(label(item.title, 14f, strong, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                            addView(label(item.sub, 11.5f, muted).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                        }, LinearLayout.LayoutParams(0, -2, 1f))
+                        addView(StudioDesign.badge(this@MainActivity, "@${item.handle}", primary, pale))
+                        setOnClickListener {
+                            val current = input.text?.toString().orEmpty()
+                            val curPos = input.selectionStart.coerceIn(0, current.length)
+                            val replacement = "@${item.handle} "
+                            val updated = current.substring(0, atIdx.coerceIn(0, current.length)) + replacement + current.substring(curPos)
+                            input.setText(updated)
+                            input.setSelection((atIdx + replacement.length).coerceAtMost(updated.length))
+                            hideMentionPanel()
+                            val cKey = item.connectorKey
+                            if (cKey != null) {
+                                if (newDraft) {
+                                    pendingDraftConnectors.add(cKey)
+                                    toast("${item.title} sélectionné")
+                                } else {
+                                    val r = try { JSONObject(py.callAttr("connector_set_active", id, cKey, true).toString()) } catch (_: Throwable) { JSONObject().put("ok", false) }
+                                    if (r.optBoolean("ok")) toast("${item.title} activé")
+                                    else toast(r.optString("error", "${item.title} non disponible dans ce mode"))
+                                }
+                            }
+                        }
+                    }
+                    mentionPanel.addView(rowView)
+                }
+            }
+            mentionPanel.visibility = View.VISIBLE
+            mentionScroll.visibility = View.VISIBLE
+            val maxH = dp(220)
+            mentionScroll.post {
+                val h = mentionPanel.measuredHeight
+                mentionScroll.layoutParams = (mentionScroll.layoutParams as LinearLayout.LayoutParams).apply {
+                    height = if (h > maxH) maxH else -2
+                }
+            }
         }
         fillPrompt = { text ->
             input.setText(text)
@@ -1887,7 +2459,23 @@ class MainActivity : Activity() {
                 if (busy && busySession == id) { py.callAttr("cancel"); toast("Arrêt demandé…"); return@setOnClickListener }
                 val text = input.text.toString().trim(); val list = attachments[id]?.toList() ?: emptyList()
                 if ((text.isNotEmpty() || list.isNotEmpty()) && !busy) {
+                    hideMentionPanel()
                     val target = if (newDraft) materializeDraft(id, currentMode, currentProjectId) ?: return@setOnClickListener else id
+                    // Auto-activate any connected connector explicitly mentioned with @ or picked on the draft
+                    val toActivate = mutableSetOf<String>()
+                    toActivate.addAll(pendingDraftConnectors)
+                    pendingDraftConnectors.clear()
+                    val lower = text.lowercase()
+                    if (Regex("^\\s*@google(_workspace)?\\b").containsMatchIn(lower)) toActivate.add("google_workspace")
+                    if (Regex("^\\s*@github\\b").containsMatchIn(lower)) toActivate.add("github")
+                    for (ck in toActivate) {
+                        try {
+                            val st = JSONObject(py.callAttr("connector_status", ck).toString())
+                            if (st.optBoolean("configured")) {
+                                py.callAttr("connector_set_active", target, ck, true)
+                            }
+                        } catch (_: Throwable) {}
+                    }
                     if (target == id) scroll.followEnd(); drafts[target] = ""; attachments.remove(target); val json = JSONArray(); list.forEach { json.put(it) }
                     (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(input.windowToken, 0)
                     val preview = if (text.isBlank()) "Analyse les pièces jointes." else text
@@ -1911,7 +2499,7 @@ class MainActivity : Activity() {
         if (busy && busySession != id) JobRunner.whenIdle { if (activeTranscript === scroll && scroll.isAttachedToWindow) syncControls() }
         input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
-            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { updateSend() }
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { updateSend(); refreshMentionPopup() }
             override fun afterTextChanged(s: Editable?) {}
         }); updateSend()
         controls.addView(sendTarget, LinearLayout.LayoutParams(dp(48), dp(48))); box.addView(controls); compose.addView(box)
@@ -2003,39 +2591,64 @@ class MainActivity : Activity() {
                 try { startActivityForResult(intent, 302) } catch (_: Exception) { toast("Sélecteur de fichiers indisponible.") }
             })
             body.addView(gap(10))
-            if (!harbor && mode == "work") {
-                val connector = "google_workspace"
-                val status = try { JSONObject(py.callAttr("connector_status", connector).toString()) } catch (_: Exception) { JSONObject() }
-                val active = try { py.callAttr("connector_active", id, connector).toString() == "true" } catch (_: Exception) { false }
-                val connRow = LinearLayout(this).apply {
-                    gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(10), dp(10), dp(10))
-                    background = shape(surfaceWarm, 15, line); minimumHeight = dp(58)
+            if (!harbor && mode in listOf("work", "code")) {
+                fun addNativeConnectorToggle(
+                    connectorKey: String,
+                    title: String,
+                    logoKey: String,
+                    unconfiguredHint: String,
+                    onConfigure: () -> Unit
+                ) {
+                    val status = try { JSONObject(py.callAttr("connector_status", connectorKey).toString()) } catch (_: Exception) { JSONObject() }
+                    val configured = status.optBoolean("configured")
+                    val active = configured && try { py.callAttr("connector_active", id, connectorKey).toString() == "true" } catch (_: Exception) { false }
+                    val sub = if (!configured) unconfiguredHint else status.optString("account").ifBlank { "Compte lié" }
+                    val connRow = LinearLayout(this).apply {
+                        gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(10), dp(10), dp(10))
+                        background = touch(surfaceWarm, 15, line); minimumHeight = dp(58)
+                    }
+                    connRow.addView(ConnectorLogo(this, logoKey), LinearLayout.LayoutParams(dp(36), dp(36)))
+                    connRow.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
+                    connRow.addView(column().apply {
+                        addView(label(title, 14.5f, strong, true))
+                        addView(label(sub, 12f, muted).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                    if (configured) {
+                        connRow.addView(Switch(this).apply {
+                            isChecked = active
+                            minimumWidth = dp(48); minimumHeight = dp(48)
+                            contentDescription = "Activer $title pour cette discussion"
+                            setOnCheckedChangeListener { _, checked ->
+                                val res = try { JSONObject(py.callAttr("connector_set_active", id, connectorKey, checked).toString()) } catch (_: Exception) { JSONObject().put("ok", false) }
+                                if (res.optBoolean("ok")) toast(if (checked) "$title activé" else "$title désactivé")
+                                else toast(res.optString("error", "Activation impossible"))
+                            }
+                        })
+                    } else {
+                        connRow.isClickable = true; connRow.isFocusable = true
+                        connRow.setOnClickListener { dialog.dismiss(); onConfigure() }
+                        connRow.addView(icon("right", muted), LinearLayout.LayoutParams(dp(14), dp(14)))
+                    }
+                    body.addView(connRow)
+                    body.addView(gap(8))
                 }
-                connRow.addView(StudioDesign.monogramBadge(this, "G", StudioDesign.onClay, 0xFF4285F4.toInt(), 34, 10), LinearLayout.LayoutParams(dp(34), dp(34)))
-                connRow.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
-                connRow.addView(column().apply {
-                    addView(label("Google Workspace", 14.5f, strong, true))
-                    addView(label(if (!status.optBoolean("configured")) "Non configuré · appuyer pour lier" else status.optString("account").ifBlank { "Compte lié" }, 12f, muted))
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                if (status.optBoolean("configured")) {
-                    connRow.addView(Switch(this).apply {
-                        isChecked = active; contentDescription = "Activer Google Workspace pour cette discussion"
-                        setOnCheckedChangeListener { _, checked ->
-                            py.callAttr("connector_set_active", id, connector, checked)
-                            toast(if (checked) "Google Workspace activé" else "Google Workspace désactivé")
-                        }
+
+                if (mode == "work") {
+                    addNativeConnectorToggle(
+                        "google_workspace", "Google Workspace", "google_workspace",
+                        "Drive, Docs et Sheets · appuyer pour lier"
+                    ) { editGoogleConnector() }
+                }
+                addNativeConnectorToggle(
+                    "github", "GitHub", "github",
+                    "Dépôts, code, issues et PR · appuyer pour lier"
+                ) { editGitHubConnector() }
+                if (mode == "code") {
+                    body.addView(sheetRow("Environnement Linux", "Ouvrir Alpine, Debian ou SSH dans le terminal", "terminal") {
+                        dialog.dismiss(); showExecutionEnvironments()
                     })
-                } else {
-                    connRow.setOnClickListener { dialog.dismiss(); editGoogleConnector() }
-                    connRow.addView(icon("right", muted), LinearLayout.LayoutParams(dp(14), dp(14)))
+                    body.addView(gap(8))
                 }
-                body.addView(connRow)
-                body.addView(gap(8))
-            } else if (!harbor && mode == "code") {
-                body.addView(sheetRow("Environnement Linux", "Ouvrir Alpine, Debian ou SSH dans le terminal", "terminal") {
-                    dialog.dismiss(); showExecutionEnvironments()
-                })
-                body.addView(gap(8))
             }
             body.addView(sheetRow("Connecteurs & MCP", "Gérer Google Workspace, GitHub, Notion, Slack et serveurs MCP", "plug") {
                 dialog.dismiss(); showConnectors()
@@ -2066,6 +2679,7 @@ class MainActivity : Activity() {
         val (_, body) = scrollArea(18)
 
         val google = JSONObject(try { py.callAttr("connector_status", "google_workspace").toString() } catch (_: Exception) { "{}" })
+        val github = JSONObject(try { py.callAttr("connector_status", "github").toString() } catch (_: Exception) { "{}" })
         val savedMcp = JSONArray(try { py.callAttr("mcp_servers").toString() } catch (_: Exception) { "[]" })
         val testState = getSharedPreferences("mcp_connection_status", MODE_PRIVATE)
         val envId = try { volumeId() } catch (_: Exception) { "none" }
@@ -2081,14 +2695,12 @@ class MainActivity : Activity() {
         )
 
         val catalog = listOf(
-            CatalogItem("GitHub", "GH", 0xFF24292E.toInt(), "dev", "Dépôts, pull requests, issues et recherche de code", "https://api.githubcopilot.com/mcp/"),
             CatalogItem("Slack", "SL", 0xFF611F69.toInt(), "comm", "Canaux, messages et recherche dans vos espaces", "https://mcp.slack.com/mcp"),
             CatalogItem("Notion", "N", 0xFF1F1F1D.toInt(), "prod", "Pages, bases de données et recherche documentaire", "https://mcp.notion.com/mcp"),
             CatalogItem("Linear", "LN", 0xFF5E6AD2.toInt(), "dev", "Tickets, cycles et feuilles de route produit", "https://mcp.linear.app/mcp"),
             CatalogItem("Atlassian", "AT", 0xFF0052CC.toInt(), "prod", "Projets Jira et pages Confluence", "https://mcp.atlassian.com/v2/mcp"),
             CatalogItem("Figma", "FG", 0xFFF24E1E.toInt(), "dev", "Maquettes, composants et tableaux FigJam", "https://mcp.figma.com/mcp"),
             CatalogItem("Sentry", "ST", 0xFF362D59.toInt(), "dev", "Incidents, traces d’erreurs et diagnostics", "https://mcp.sentry.dev/mcp"),
-            CatalogItem("Google Calendar", "GC", 0xFF1A73E8.toInt(), "prod", "Événements, disponibilités et planification", ""),
             CatalogItem("Brave Search", "BR", 0xFFFB542B.toInt(), "prod", "Recherche Web indépendante et actualités", "https://mcp.brave.com/mcp"),
             CatalogItem("Supabase", "SB", 0xFF3ECF8E.toInt(), "dev", "Bases PostgreSQL, schémas et fonctions", "https://mcp.supabase.com/mcp"),
             CatalogItem("Stripe", "SR", 0xFF635BFF.toInt(), "prod", "Factures, abonnements et paiements", "https://mcp.stripe.com"),
@@ -2099,6 +2711,7 @@ class MainActivity : Activity() {
 
         var activeCount = 0
         if (google.optBoolean("configured")) activeCount++
+        if (github.optBoolean("configured")) activeCount++
         if (envId != "none") activeCount++
         if (accessibilityOn) activeCount++
         for (i in 0 until savedMcp.length()) {
@@ -2111,7 +2724,7 @@ class MainActivity : Activity() {
         body.addView(gap(6))
         body.addView(displayTitle("Connecteurs", 30f))
         body.addView(gap(6))
-        body.addView(label("Reliez NEMESIS à vos outils et serveurs MCP. Les jetons sont chiffrés dans Android Keystore.", 14f, muted))
+        body.addView(label("Google Workspace et GitHub fonctionnent en natif. Les autres services passent par MCP. Les jetons sont chiffrés dans Android Keystore.", 14f, muted))
         body.addView(gap(14))
 
         // Summary + primary button card
@@ -2122,7 +2735,7 @@ class MainActivity : Activity() {
         summaryCard.addView(column().apply {
             addView(label("$activeCount actif${if (activeCount > 1) "s" else ""} · ${savedMcp.length()} MCP configuré${if (savedMcp.length() > 1) "s" else ""}", 14f, strong, true))
             addView(gap(2))
-            addView(label("${catalog.size} connecteurs disponibles", 12f, muted))
+            addView(label("2 natifs essentiels · ${catalog.size} connecteurs MCP", 12f, muted))
         }, LinearLayout.LayoutParams(0, -2, 1f))
         summaryCard.addView(action("＋  MCP", primary, StudioDesign.onClay) { addMcpServer() })
         body.addView(summaryCard)
@@ -2182,38 +2795,63 @@ class MainActivity : Activity() {
             val q = connectorQuery.trim()
             val f = connectorFilter
             val showSystem = f in setOf("all", "system") || (f == "active" && (envId != "none" || accessibilityOn))
-            val showNative = f in setOf("all", "prod") || (f == "active" && google.optBoolean("configured"))
+            val gOk = google.optBoolean("configured")
+            val ghOk = github.optBoolean("configured")
+            val showGoogle = (f in setOf("all", "prod") || (f == "active" && gOk)) &&
+                (q.isEmpty() || "google workspace drive docs sheets".contains(q, true))
+            val showGitHub = (f in setOf("all", "dev") || (f == "active" && ghOk)) &&
+                (q.isEmpty() || "github git depot repo code issue pr pull request".contains(q, true))
 
-            if (showNative && (q.isEmpty() || "google workspace drive docs sheets".contains(q, true))) {
-                val gOk = google.optBoolean("configured")
-                listHost.addView(eyebrow("CONNECTEUR NATIF")); listHost.addView(gap(8))
-                renderConnectorCard(
-                    "Google Workspace", "google_workspace",
-                    if (gOk) "LIÉ" else "DISPONIBLE",
-                    if (gOk) success else muted,
-                    if (gOk) successTint else surfaceWarm,
-                    if (gOk) "Compte lié (${google.optString("account")}) · Drive, Docs et Sheets" else "Lier Google Drive, Docs et Sheets via OAuth"
-                ) { editGoogleConnector() }
+            if (showGoogle || showGitHub) {
+                listHost.addView(eyebrow("CONNECTEURS ESSENTIELS")); listHost.addView(gap(8))
+                if (showGoogle) {
+                    renderConnectorCard(
+                        "Google Workspace", "google_workspace",
+                        if (gOk) "LIÉ" else "DISPONIBLE",
+                        if (gOk) success else muted,
+                        if (gOk) successTint else surfaceWarm,
+                        if (gOk) "Compte lié (${google.optString("account")}) · Drive, Docs et Sheets" else "Lier Google Drive, Docs et Sheets via OAuth (mode Agent)"
+                    ) { editGoogleConnector() }
+                }
+                if (showGitHub) {
+                    val ghLabel = github.optString("account").ifBlank { "Jeton configuré" }
+                    renderConnectorCard(
+                        "GitHub", "github",
+                        if (ghOk) "CONNECTÉ" else "DISPONIBLE",
+                        if (ghOk) success else muted,
+                        if (ghOk) successTint else surfaceWarm,
+                        if (ghOk) "$ghLabel · Dépôts, code, issues et PR (Code & Agent)" else "Connecter via jeton GitHub (Code & Agent)"
+                    ) { editGitHubConnector() }
+                }
                 listHost.addView(gap(8))
             }
 
             if (showSystem) {
+                val overlayOn = AndroidComputerBridge.canDrawOverlay()
                 val sysMatches = listOf(
                     Triple("Linux & Terminal", envId != "none", "Shell ${envTitle(envId)} · fichiers et exécution de scripts"),
-                    Triple("Contrôle Android", accessibilityOn, "Lecture d’écran et gestes via Accessibilité")
+                    Triple("Contrôle Android", accessibilityOn, "Lecture d’écran et gestes via Accessibilité"),
+                    Triple("Bulle flottante CU", overlayOn, "Suivre et arrêter le pilotage hors de l’application")
                 ).filter { q.isEmpty() || it.first.contains(q, true) || it.third.contains(q, true) }
                     .filter { f != "active" || it.second }
                 if (sysMatches.isNotEmpty()) {
                     listHost.addView(eyebrow("CAPACITÉS INTÉGRÉES")); listHost.addView(gap(8))
                     for ((title, active, desc) in sysMatches) {
                         val isLinux = title.startsWith("Linux")
+                        val isOverlay = title.startsWith("Bulle")
                         renderConnectorCard(
                             title, if (isLinux) "linux" else "android",
-                            if (active) "ACTIF" else "INACTIF",
+                            if (active) "ACTIF" else if (isOverlay) "AUTORISER" else "INACTIF",
                             if (active) success else muted,
                             if (active) successTint else surfaceWarm,
                             desc
-                        ) { if (isLinux) showExecutionEnvironments() else AndroidComputerBridge.openAccessibilitySettings() }
+                        ) {
+                            when {
+                                isLinux -> showExecutionEnvironments()
+                                isOverlay -> AndroidComputerBridge.openOverlaySettings()
+                                else -> AndroidComputerBridge.openAccessibilitySettings()
+                            }
+                        }
                     }
                     listHost.addView(gap(8))
                 }
@@ -2289,7 +2927,7 @@ class MainActivity : Activity() {
                 background = touch(white, 13, line)
             })
             listHost.addView(gap(14))
-            listHost.addView(label("Les serveurs distants utilisant OAuth doivent fournir un jeton d’accès compatible ou une passerelle adaptée. Un connecteur n’est affiché comme connecté qu’après un test positif.", 12f, muted))
+            listHost.addView(label("Google Workspace (Drive, Docs, Sheets) et GitHub (dépôts, code, issues, PR) s’activent par discussion via le bouton ＋. Les serveurs MCP distants permettent d’ajouter d’autres services compatibles.", 12f, muted))
         }
 
         val chips = listOf("all" to "Tous", "active" to "Actifs", "prod" to "Productivité", "dev" to "Développement", "comm" to "Communication", "system" to "Système")
@@ -2298,7 +2936,7 @@ class MainActivity : Activity() {
             for ((key, title) in chips) {
                 val selected = connectorFilter == key
                 val chip = label(title, 13f, if (selected) StudioDesign.onClay else inkSoft, selected).apply {
-                    gravity = Gravity.CENTER; minHeight = dp(40); setPadding(dp(14), dp(8), dp(14), dp(8))
+                    gravity = Gravity.CENTER; minHeight = dp(48); setPadding(dp(16), dp(10), dp(16), dp(10))
                     background = touch(if (selected) primary else white, 99, if (selected) null else line)
                     isClickable = true; isFocusable = true
                     setOnClickListener { connectorFilter = key; buildChips(); populate() }
@@ -2323,25 +2961,152 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun editGitHubConnector() {
+        val old = JSONObject(try { py.callAttr("connector_status", "github").toString() } catch (_: Exception) { "{}" })
+        val configured = old.optBoolean("configured")
+        val sub = if (configured) {
+            "Compte connecté : ${old.optString("account").ifBlank { "Jeton enregistré" }}. Utilisable dans les modes Code et Agent via le bouton ＋."
+        } else {
+            "Reliez GitHub avec un Personal Access Token (fine-grained recommandé : droits Metadata, Contents, Issues et Pull Requests en lecture, Issues en écriture). Le jeton est chiffré dans Android Keystore."
+        }
+        sheet("GitHub", sub) { body, dialog ->
+            val feedback = label("", 12.5f, muted).apply { visibility = View.GONE }
+            if (configured) {
+                val infoCard = LinearLayout(this).apply {
+                    gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12))
+                    background = shape(surfaceWarm, 14, line)
+                }
+                infoCard.addView(ConnectorLogo(this, "github"), LinearLayout.LayoutParams(dp(34), dp(34)))
+                infoCard.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
+                infoCard.addView(column().apply {
+                    addView(label(old.optString("name").ifBlank { old.optString("account").ifBlank { "GitHub" } }, 14.5f, strong, true))
+                    addView(label(old.optString("account").ifBlank { "Jeton chiffré localement" } + " · Dépôts, code, issues, PR", 12f, muted))
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                body.addView(infoCard)
+                body.addView(gap(10))
+                body.addView(action("Tester la connexion GitHub", pale, primary) {
+                    feedback.visibility = View.VISIBLE
+                    feedback.setTextColor(muted)
+                    feedback.text = "Vérification en cours auprès de GitHub…"
+                    Thread {
+                        val res = try { JSONObject(py.callAttr("github_test_config").toString()) }
+                            catch (e: Exception) { JSONObject().put("ok", false).put("error", e.message ?: "Erreur") }
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                            if (res.optBoolean("ok")) {
+                                val scopes = res.optString("scopes")
+                                feedback.setTextColor(success)
+                                feedback.text = "Connecté en tant que ${res.optString("account")}" +
+                                    if (scopes.isNotBlank()) " · droits : $scopes" else ""
+                                toast("GitHub connecté (${res.optString("account")})")
+                                if (screen == "connectors") showConnectors()
+                            } else {
+                                feedback.setTextColor(danger)
+                                feedback.text = res.optString("error", "Test GitHub impossible")
+                            }
+                        }
+                    }.start()
+                })
+                body.addView(gap(8))
+            }
+
+            val tokenInput = formField(
+                if (configured) "Remplacer le jeton (ghp_… ou github_pat_…)" else "Jeton GitHub (ghp_… ou github_pat_…)",
+                secret = true
+            )
+            body.addView(tokenInput)
+            body.addView(gap(8))
+            body.addView(feedback)
+            body.addView(gap(10))
+            body.addView(action("Enregistrer & tester", primary, StudioDesign.onClay) {
+                val raw = tokenInput.text?.toString()?.trim().orEmpty()
+                if (raw.length < 12) {
+                    feedback.visibility = View.VISIBLE
+                    feedback.setTextColor(danger)
+                    feedback.text = "Colle un jeton GitHub valide (ghp_… ou github_pat_…)."
+                    return@action
+                }
+                feedback.visibility = View.VISIBLE
+                feedback.setTextColor(muted)
+                feedback.text = "Validation du jeton auprès de api.github.com…"
+                Thread {
+                    val res = try { JSONObject(py.callAttr("github_test_config", raw).toString()) }
+                        catch (e: Exception) { JSONObject().put("ok", false).put("error", e.message ?: "Erreur") }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (res.optBoolean("ok")) {
+                            try {
+                                GitHubBridge.saveToken(
+                                    raw,
+                                    res.optString("login"),
+                                    res.optString("name"),
+                                    res.optString("avatar_url")
+                                )
+                                py.callAttr("connector_refresh_status")
+                                toast("GitHub connecté : ${res.optString("account")}")
+                                if (dialog.isShowing) dialog.dismiss()
+                                showConnectors()
+                            } catch (e: Exception) {
+                                feedback.setTextColor(danger)
+                                feedback.text = e.message ?: "Impossible de chiffrer le jeton."
+                            }
+                        } else {
+                            feedback.setTextColor(danger)
+                            feedback.text = res.optString("error", "Jeton GitHub refusé.")
+                        }
+                    }
+                }.start()
+            })
+            body.addView(gap(8))
+            body.addView(action("Créer un jeton sur github.com", white, strong) {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/settings/tokens?type=beta")))
+                } catch (_: Exception) {
+                    toast("Impossible d’ouvrir le navigateur.")
+                }
+            }.apply { background = touch(white, 13, line) })
+            if (configured) {
+                body.addView(gap(8))
+                body.addView(action("Déconnecter GitHub", Color.TRANSPARENT, danger) {
+                    py.callAttr("connector_disconnect", "github")
+                    dialog.dismiss()
+                    toast("GitHub déconnecté")
+                    showConnectors()
+                })
+            }
+        }
+    }
+
     private fun editGoogleConnector() {
         val old=JSONObject(try { py.callAttr("connector_status","google_workspace").toString() } catch(_:Exception) { "{}" })
-        sheet("Google Workspace", "Connexion via l’écran Google officiel, pas dans la WebView DeepSeek. Le projet Android doit être enregistré dans Google Cloud Console (APIs Drive, Docs et Sheets activées, OAuth client Android avec le package et le certificat de signature). Accès Drive en lecture + création/modification des fichiers créés par NEMESIS.") { body, dialog ->
+        sheet("Google Workspace", "Connexion via l’écran Google officiel. Assure-toi que les APIs Google Drive, Docs et Sheets sont activées dans Google Cloud Console (projet nemesis-e0be2). Lecture Drive + création de Docs et Sheets dans le mode Agent via le bouton ＋.") { body, dialog ->
+            val feedback = label("", 12.5f, muted).apply { visibility = View.GONE }
             if(old.optBoolean("configured")) {
-                body.addView(label("Compte lié : ${old.optString("account")} · l’accès Drive doit être vérifié",14f,strong)); body.addView(gap(12))
+                body.addView(label("Compte lié : ${old.optString("account")}",14f,strong,true)); body.addView(gap(10))
                 body.addView(action("Tester l’accès Google Drive",pale,primary) {
-                    toast("Vérification de l’accès Google Drive…")
+                    feedback.visibility = View.VISIBLE
+                    feedback.setTextColor(muted)
+                    feedback.text = "Vérification de l’accès Google Drive…"
                     Thread {
                         val result=try { JSONObject(py.callAttr("google_test_config").toString()) }
                             catch(e:Exception) { JSONObject().put("ok",false).put("error",e.message ?: "Erreur") }
                         runOnUiThread {
-                            if(!isFinishing && !isDestroyed) toast(if(result.optBoolean("ok")) "Google Drive fonctionne pour ${result.optString("account")}" else result.optString("error","Test Google impossible"))
+                            if(!isFinishing && !isDestroyed) {
+                                val ok = result.optBoolean("ok")
+                                if (dialog.isShowing) {
+                                    feedback.setTextColor(if (ok) success else danger)
+                                    feedback.text = if (ok) "Google Drive API opérationnelle pour ${result.optString("account")}"
+                                        else result.optString("error", "Test Google impossible")
+                                }
+                                toast(if(ok) "Google Drive fonctionne pour ${result.optString("account")}" else result.optString("error","Test Google impossible"))
+                            }
                         }
                     }.start()
-                }); body.addView(gap(8))
+                }); body.addView(gap(6)); body.addView(feedback); body.addView(gap(8))
                 body.addView(action("Déconnecter ce compte",Color.TRANSPARENT,danger) {
                     val options=GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN).requestEmail().build()
                     GoogleSignIn.getClient(this,options).revokeAccess().addOnCompleteListener { task ->
-                        py.callAttr("connector_disconnect","google_workspace"); dialog.dismiss(); showSettings()
+                        py.callAttr("connector_disconnect","google_workspace"); dialog.dismiss(); showConnectors()
                         if(!task.isSuccessful) toast("Compte déconnecté localement ; révocation Google à confirmer en ligne.")
                     }
                 }); body.addView(gap(8))
@@ -2367,57 +3132,379 @@ class MainActivity : Activity() {
         try{startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{addCategory(Intent.CATEGORY_OPENABLE);type="*/*"},304)}catch(_:Exception){uploadPlace=null;toast("Sélecteur de fichiers indisponible.")}
     }
     private fun sizeLabel(value:Long):String=when{value<1024L->"$value o";value<1048576L->"${(value+1023)/1024} Kio";else->String.format(java.util.Locale.FRENCH,"%.1f Mio",value/1048576.0)}
-    private fun showFiles(){
-        screen="files";currentSession=null;currentProjectId=null;frame()
-        root.addView(topBar("Fichiers","Bibliothèque"));root.addView(separator())
-        val (_,body)=scrollArea(18);val env=volumeId()
-        body.addView(gap(6));body.addView(eyebrow("BIBLIOTHÈQUE"))
-        body.addView(gap(6));body.addView(displayTitle("Vos fichiers",30f))
-        body.addView(gap(6));body.addView(label("Consultez et exportez les documents générés ou importés dans vos espaces.",14f,muted))
-        body.addView(gap(14))
-        val status=LinearLayout(this).apply{
-            gravity=Gravity.CENTER_VERTICAL;setPadding(dp(14),dp(12),dp(10),dp(12))
-            background=shape(white,16,line)
+    private fun artifactGlyph(category: String): String = when (category) {
+        "code" -> "code"
+        "data" -> "layers"
+        "media" -> "eye"
+        else -> "file"
+    }
+
+    private fun artifactCategoryLabel(category: String): String = when (category) {
+        "code" -> "Code"
+        "data" -> "Données"
+        "media" -> "Médias"
+        else -> "Document"
+    }
+
+    private fun showChatArtifact(item: JSONObject) {
+        val title = item.optString("title", "Artefact")
+        val lang = item.optString("lang", item.optString("ext", "txt")).uppercase()
+        val lines = item.optInt("lines", 0)
+        val size = item.optLong("size", 0L)
+        val content = item.optString("content", "")
+        val sid = item.optString("session_id", "")
+        val subtitle = buildString {
+            append(lang)
+            if (lines > 0) append(" · $lines lignes")
+            if (size > 0) append(" · ${sizeLabel(size)}")
         }
-        status.addView(StudioDesign.iconBadge(this,"terminal",if(env=="none")muted else primary,if(env=="none")surfaceWarm else pale,36,17,10),LinearLayout.LayoutParams(dp(36),dp(36)))
-        status.addView(View(this),LinearLayout.LayoutParams(dp(12),1))
-        status.addView(column().apply{
-            addView(label(envTitle(env),14f,strong,true))
-            addView(gap(2))
-            addView(label(if(env=="none")"Aucun environnement actif" else "Volume prêt",12f,if(env=="none")muted else success))
-        },LinearLayout.LayoutParams(0,-2,1f))
-        status.addView(action(if(env=="none")"Configurer" else "Importer",pale,primary){if(env=="none")showExecutionEnvironments()else chooseWorkspaceTarget()})
-        body.addView(status);body.addView(gap(18))
-        body.addView(eyebrow("EMPLACEMENTS"));body.addView(gap(10))
-        val list=column();body.addView(list);list.addView(label("Lecture du volume…",14f,muted))
-        root.addView(bottomNav("files"))
-        Thread{try{
-            val groups=JSONArray(py.callAttr("library_index").toString())
-            runOnUiThread{
-                if(!list.isAttachedToWindow)return@runOnUiThread;list.removeAllViews()
-                for(i in 0 until groups.length()){
-                    val g=groups.getJSONObject(i);val n=g.optInt("count")
-                    val caption=if(n<0)"Sur le serveur SSH" else "$n${if(g.optBoolean("more"))"+" else ""} fichier${if(n==1)"" else "s"}"
-                    val place=Place(g.getString("kind"),g.optString("key"),env);val title=g.optString("title")
-                    list.addView(itemRow("files",title,g.optString("caption")+" · "+caption){showGroup(place,title)});list.addView(gap(8))
+        sheet(title, subtitle) { body, dialog ->
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            actions.addView(action("Copier", primary, StudioDesign.onClay) {
+                try {
+                    val cb = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cb.setPrimaryClip(android.content.ClipData.newPlainText(title, content))
+                    toast("Artefact copié")
+                } catch (_: Throwable) {
+                    toast("Copie impossible")
                 }
-                if(groups.length()==0){
-                    list.addView(column().apply{
-                        gravity=Gravity.CENTER;setPadding(dp(22),dp(28),dp(22),dp(28))
-                        background=shape(white,18,line)
-                        addView(StudioDesign.iconBadge(this@MainActivity,"files",primary,pale,48,22,14),LinearLayout.LayoutParams(dp(48),dp(48)))
-                        addView(gap(12))
-                        addView(label("Aucun fichier pour le moment",15.5f,strong,true))
-                        addView(gap(4))
-                        addView(label(if(env=="none")"Activez un environnement pour explorer vos fichiers." else "Créez ou importez un fichier depuis une discussion.",13f,muted).apply{gravity=Gravity.CENTER})
-                    })
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            actions.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
+            actions.addView(action("Partager", surfaceWarm, strong) {
+                try {
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, title)
+                        putExtra(Intent.EXTRA_TEXT, content)
+                    }
+                    startActivity(Intent.createChooser(share, "Partager l’artefact"))
+                } catch (_: Throwable) {
+                    toast("Partage indisponible")
+                }
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            body.addView(actions)
+            if (sid.isNotBlank()) {
+                body.addView(gap(8))
+                body.addView(action("Ouvrir la discussion source", pale, primary) {
+                    dialog.dismiss()
+                    showChat(sid)
+                })
+            }
+            body.addView(gap(12))
+            body.addView(label(content.ifBlank { "Contenu vide." }, 12.5f, strong).apply {
+                setTextIsSelectable(true)
+                typeface = StudioDesign.mono
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = shape(canvas, 14, line)
+                setLineSpacing(dp(2).toFloat(), 1f)
+            })
+        }
+    }
+
+    private fun showFiles() {
+        screen = "files"; currentSession = null; currentProjectId = null; frame()
+        root.addView(topBar("Artefacts", "Créations, code et fichiers")); root.addView(separator())
+        val (_, body) = scrollArea(18); val env = volumeId()
+
+        // Editorial header
+        body.addView(gap(4))
+        body.addView(eyebrow("BIBLIOTHÈQUE"))
+        body.addView(gap(5))
+        body.addView(displayTitle("Artefacts", 30f))
+        body.addView(gap(5))
+        body.addView(label("Retrouvez vos blocs de code, documents générés et fichiers d’espace de travail.", 13.5f, muted))
+        body.addView(gap(14))
+
+        // Segmented tab bar: Artefacts | Fichiers
+        val seg = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = shape(surfaceWarm, 14, line)
+        }
+        fun segBtn(key: String, title: String): TextView {
+            val active = artifactsTab == key
+            return TextView(this).apply {
+                text = title
+                textSize = 13.5f
+                typeface = if (active) StudioDesign.medium else StudioDesign.body
+                setTextColor(if (active) strong else muted)
+                gravity = Gravity.CENTER
+                minimumHeight = dp(40)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = if (active) shape(white, 11, line) else null
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Onglet $title"
+                setOnClickListener {
+                    if (artifactsTab != key) {
+                        artifactsTab = key
+                        showFiles()
+                    }
                 }
             }
-        }catch(e:Exception){runOnUiThread{if(list.isAttachedToWindow){list.removeAllViews();list.addView(label("Lecture impossible : ${e.message}",14f,danger))}}}}.start()
+        }
+        seg.addView(segBtn("artifacts", "Artefacts"), LinearLayout.LayoutParams(0, -2, 1f))
+        seg.addView(View(this), LinearLayout.LayoutParams(dp(4), 1))
+        seg.addView(segBtn("volumes", "Fichiers"), LinearLayout.LayoutParams(0, -2, 1f))
+        body.addView(seg)
+        body.addView(gap(14))
+
+        if (artifactsTab == "volumes") {
+            val status = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(12), dp(10), dp(12))
+                background = shape(white, 16, line)
+            }
+            status.addView(StudioDesign.iconBadge(this, "terminal", if (env == "none") muted else primary, if (env == "none") surfaceWarm else pale, 36, 17, 10), LinearLayout.LayoutParams(dp(36), dp(36)))
+            status.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
+            status.addView(column().apply {
+                addView(label(envTitle(env), 14f, strong, true))
+                addView(gap(2))
+                addView(label(if (env == "none") "Aucun environnement actif" else "Volume prêt", 12f, if (env == "none") muted else success))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            status.addView(action(if (env == "none") "Configurer" else "Importer", pale, primary) { if (env == "none") showExecutionEnvironments() else chooseWorkspaceTarget() })
+            body.addView(status); body.addView(gap(18))
+            body.addView(eyebrow("EMPLACEMENTS")); body.addView(gap(10))
+            val list = column(); body.addView(list); list.addView(label("Lecture du volume…", 14f, muted))
+            root.addView(bottomNav("files"))
+            Thread {
+                try {
+                    val groups = JSONArray(py.callAttr("library_index").toString())
+                    runOnUiThread {
+                        if (!list.isAttachedToWindow) return@runOnUiThread; list.removeAllViews()
+                        for (i in 0 until groups.length()) {
+                            val g = groups.getJSONObject(i); val n = g.optInt("count")
+                            val caption = if (n < 0) "Sur le serveur SSH" else "$n${if (g.optBoolean("more")) "+" else ""} fichier${if (n == 1) "" else "s"}"
+                            val place = Place(g.getString("kind"), g.optString("key"), env); val title = g.optString("title")
+                            list.addView(itemRow("files", title, g.optString("caption") + " · " + caption) { showGroup(place, title) }); list.addView(gap(8))
+                        }
+                        if (groups.length() == 0) {
+                            list.addView(column().apply {
+                                gravity = Gravity.CENTER; setPadding(dp(22), dp(28), dp(22), dp(28))
+                                background = shape(white, 18, line)
+                                addView(StudioDesign.iconBadge(this@MainActivity, "files", primary, pale, 48, 22, 14), LinearLayout.LayoutParams(dp(48), dp(48)))
+                                addView(gap(12))
+                                addView(label("Aucun fichier pour le moment", 15.5f, strong, true))
+                                addView(gap(4))
+                                addView(label(if (env == "none") "Activez un environnement pour explorer vos fichiers." else "Créez ou importez un fichier depuis une discussion.", 13f, muted).apply { gravity = Gravity.CENTER })
+                            })
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { if (list.isAttachedToWindow) { list.removeAllViews(); list.addView(label("Lecture impossible : ${e.message}", 14f, danger)) } }
+                }
+            }.start()
+            return
+        }
+
+        // --- Artefacts tab: unified search + category chips + cards ---
+        val searchWrap = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(2), dp(8), dp(2))
+            minimumHeight = dp(48)
+            background = shape(white, 14, line)
+        }
+        searchWrap.addView(icon("search", muted), LinearLayout.LayoutParams(dp(18), dp(18)))
+        searchWrap.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
+        val searchInput = EditText(this).apply {
+            hint = "Rechercher un artefact…"
+            setText(artifactQuery)
+            textSize = 13.5f
+            typeface = StudioDesign.body
+            setTextColor(strong)
+            setHintTextColor(muted)
+            background = null
+            setSingleLine(true)
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        searchWrap.addView(searchInput, LinearLayout.LayoutParams(0, -2, 1f))
+        if (env != "none") {
+            val importIcon = iconButton("plus", "Importer un fichier", primary) { chooseWorkspaceTarget() }
+            searchWrap.addView(importIcon, LinearLayout.LayoutParams(dp(48), dp(48)))
+        }
+        body.addView(searchWrap)
+        body.addView(gap(12))
+
+        val chipsScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val chipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chipsScroll.addView(chipsRow)
+        body.addView(chipsScroll)
+        body.addView(gap(14))
+
+        val list = column()
+        body.addView(list)
+        list.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(28), dp(18), dp(28))
+            background = shape(white, 16, line)
+            addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true }, LinearLayout.LayoutParams(dp(22), dp(22)))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(12), 1))
+            addView(label("Analyse des artefacts…", 13.5f, muted))
+        })
+        root.addView(bottomNav("files"))
+
+        var loadedItems = JSONArray()
+        fun renderArtifacts() {
+            if (!list.isAttachedToWindow) return
+            val all = (0 until loadedItems.length()).mapNotNull { loadedItems.optJSONObject(it) }
+            val counts = mutableMapOf("all" to all.size, "code" to 0, "document" to 0, "data" to 0, "media" to 0)
+            all.forEach {
+                val c = it.optString("category", "document")
+                counts[c] = (counts[c] ?: 0) + 1
+            }
+
+            chipsRow.removeAllViews()
+            listOf(
+                "all" to "Tous",
+                "code" to "Code",
+                "document" to "Documents",
+                "data" to "Données",
+                "media" to "Médias"
+            ).forEachIndexed { idx, (key, title) ->
+                val active = artifactFilter == key
+                val count = counts[key] ?: 0
+                val chip = TextView(this).apply {
+                    text = if (count > 0) "$title · $count" else title
+                    textSize = 12.5f
+                    typeface = if (active) StudioDesign.medium else StudioDesign.body
+                    setTextColor(if (active) StudioDesign.onClay else inkSoft)
+                    gravity = Gravity.CENTER
+                    minimumHeight = dp(38)
+                    setPadding(dp(14), dp(7), dp(14), dp(7))
+                    background = touch(if (active) primary else white, 99, if (active) null else line)
+                    isClickable = true; isFocusable = true
+                    contentDescription = "Filtrer : $title"
+                    setOnClickListener {
+                        artifactFilter = key
+                        renderArtifacts()
+                    }
+                }
+                val lp = LinearLayout.LayoutParams(-2, -2).apply { if (idx > 0) marginStart = dp(8) }
+                chipsRow.addView(chip, lp)
+            }
+
+            val q = artifactQuery.trim().lowercase()
+            val filtered = all.filter { item ->
+                val matchCat = artifactFilter == "all" || item.optString("category", "document") == artifactFilter
+                val matchQ = q.isEmpty() ||
+                    item.optString("title").lowercase().contains(q) ||
+                    item.optString("location").lowercase().contains(q) ||
+                    item.optString("ext").lowercase().contains(q)
+                matchCat && matchQ
+            }
+
+            list.removeAllViews()
+            if (filtered.isEmpty()) {
+                list.addView(column().apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(22), dp(28), dp(22), dp(28))
+                    background = shape(white, 18, line)
+                    addView(StudioDesign.iconBadge(this@MainActivity, "layers", primary, pale, 48, 22, 14), LinearLayout.LayoutParams(dp(48), dp(48)))
+                    addView(gap(12))
+                    addView(label(if (all.isEmpty()) "Aucun artefact pour le moment" else "Aucun résultat", 15.5f, strong, true))
+                    addView(gap(4))
+                    addView(label(
+                        if (all.isEmpty()) "Les blocs de code, documents et fichiers créés avec NEMESIS apparaîtront automatiquement ici."
+                        else "Essayez un autre mot-clé ou filtre.",
+                        13f, muted
+                    ).apply { gravity = Gravity.CENTER })
+                    addView(gap(14))
+                    addView(action(if (all.isEmpty()) "Explorer les fichiers" else "Réinitialiser les filtres", pale, primary) {
+                        if (all.isEmpty()) {
+                            artifactsTab = "volumes"
+                            showFiles()
+                        } else {
+                            artifactFilter = "all"
+                            artifactQuery = ""
+                            searchInput.setText("")
+                            renderArtifacts()
+                        }
+                    })
+                })
+                return
+            }
+
+            val group = column().apply { background = shape(white, 16, line) }
+            filtered.forEachIndexed { idx, item ->
+                if (idx > 0) group.addView(StudioDesign.divider(this, 16))
+                val cat = item.optString("category", "document")
+                val ext = item.optString("ext").uppercase().ifBlank { artifactCategoryLabel(cat).uppercase().take(4) }
+                val source = item.optString("source", "file")
+                val title = item.optString("title", "Artefact")
+                val loc = item.optString("location", "")
+                val sizeVal = item.optLong("size", 0L)
+                val meta = buildString {
+                    if (loc.isNotBlank()) append(loc)
+                    if (sizeVal > 0L) {
+                        if (isNotEmpty()) append(" · ")
+                        append(sizeLabel(sizeVal))
+                    }
+                }
+                val row = LinearLayout(this).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(64)
+                    setPadding(dp(14), dp(11), dp(14), dp(11))
+                    background = touch(Color.TRANSPARENT, 14)
+                    isClickable = true; isFocusable = true
+                    setOnClickListener {
+                        if (source == "chat") {
+                            showChatArtifact(item)
+                        } else {
+                            val p = Place(item.optString("kind"), item.optString("key"), item.optString("env", env))
+                            openLibraryFile(p, item.optString("name", title))
+                        }
+                    }
+                }
+                row.addView(
+                    StudioDesign.iconBadge(this, artifactGlyph(cat), primary, pale, 40, 19, 12),
+                    LinearLayout.LayoutParams(dp(40), dp(40))
+                )
+                row.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
+                row.addView(column().apply {
+                    addView(label(title, 14.5f, strong, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                    if (meta.isNotBlank()) {
+                        addView(gap(2))
+                        addView(label(meta, 12f, muted).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                    }
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(
+                    StudioDesign.badge(this, ext.take(6), if (cat == "code") primary else inkSoft, if (cat == "code") pale else surfaceWarm),
+                    LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) }
+                )
+                row.addView(icon("right", muted), LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginStart = dp(6) })
+                group.addView(row)
+            }
+            list.addView(group)
+        }
+
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun afterTextChanged(s: Editable?) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                artifactQuery = s?.toString().orEmpty()
+                renderArtifacts()
+            }
+        })
+
+        Thread {
+            try {
+                val res = JSONObject(py.callAttr("artifacts_index").toString())
+                loadedItems = res.optJSONArray("items") ?: JSONArray()
+                runOnUiThread {
+                    if (list.isAttachedToWindow) renderArtifacts()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (list.isAttachedToWindow) {
+                        list.removeAllViews()
+                        list.addView(label("Lecture impossible : ${e.message}", 14f, danger))
+                    }
+                }
+            }
+        }.start()
     }
     private fun showSessionFiles(id:String)=showGroup(place("session",id),"Fichiers de la discussion")
     private fun showGroup(p:Place,title:String){
-        if(volumeId()!=p.env){toast("L’environnement a changé. Rouvrez Fichiers.");return}
+        if(volumeId()!=p.env){toast("L’environnement a changé. Rouvrez Artefacts.");return}
         sheet(title,envTitle(p.env)+" · Espace de travail"){body,dialog->
             if(p.env!="none" && p.kind!="Recovered"){body.addView(action("Importer ici",pale,primary){dialog.dismiss();chooseImport(p)});body.addView(gap(7))}
             if(p.env!="none" && p.kind in listOf("session","Terminal")){body.addView(action("Ouvrir le terminal",Color.TRANSPARENT,primary){dialog.dismiss();showExecutionTerminal(p.env.substringBefore(':'),if(p.kind=="session")p.key else null)});body.addView(gap(5))}
@@ -2501,7 +3588,8 @@ class MainActivity : Activity() {
                     GoogleWorkspaceBridge.saveAccount(email)
                     py.callAttr("connector_refresh_status")
                     toast("Compte Google lié : $email. Teste l’accès Drive dans Connecteurs.")
-                    if(screen=="settings") showSettings()
+                    if(screen=="connectors") showConnectors()
+                    else if(screen=="settings") showSettings()
                 } catch(e:Exception) {
                     val status=(e as? com.google.android.gms.common.api.ApiException)?.statusCode
                     val message=when(status) {
@@ -2520,12 +3608,41 @@ class MainActivity : Activity() {
         if(request==reqExportDoc){val pair=pendingExportFile;pendingExportFile=null;if(result!=RESULT_OK||uri==null||pair==null)return
             val (file, _)=pair
             Thread{try{file.inputStream().use{src->val out=contentResolver.openOutputStream(uri)?:throw java.io.IOException("Destination indisponible");out.use{src.copyTo(it)}};runOnUiThread{toast("Discussion enregistrée")}}catch(_:Exception){runOnUiThread{toast("Enregistrement impossible")}}}.start();return}
+        if(request==reqStudioDownload){val bundle=pendingStudioDownload;pendingStudioDownload=null;if(bundle==null)return
+            if(result!=RESULT_OK||uri==null){bundle.file.delete();return}
+            Thread{try{bundle.file.inputStream().use{src->val out=contentResolver.openOutputStream(uri)?:throw java.io.IOException("Destination indisponible");out.use{src.copyTo(it)}};runOnUiThread{toast("Enregistré : ${bundle.filename}")}}catch(_:Exception){runOnUiThread{toast("Téléchargement impossible")}}finally{bundle.file.delete()}}.start();return}
         if(request==304){val pl=uploadPlace;uploadPlace=null;if(result!=RESULT_OK||uri==null||pl==null)return
             Thread{var tmp:File?=null;try{
                 var name="fichier";contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())name=it.getString(0)?:name};name=File(name.replace('\\','/')).name.filter{it.code>=32}.trim().trim('.').take(150).ifBlank{"fichier"}
                 val f=File.createTempFile("ui-import-",".tmp",transferDir);tmp=f;val input=contentResolver.openInputStream(uri)?:throw java.io.IOException("Fichier illisible");input.use{src->f.outputStream().use{out->val buf=ByteArray(65536);var total=0L;while(true){val n=src.read(buf);if(n<0)break;total+=n;if(total>100L*1024*1024)throw IllegalArgumentException("Limite : 100 Mio");out.write(buf,0,n)}}}
                 val copied=py.callAttr("library_import",pl.kind,pl.key,name,f.path,pl.env).toString();runOnUiThread{if(!isFinishing&&!isDestroyed){toast("Importé dans Linux : $copied");if(screen=="files")showFiles()else if(screen=="chat"&&currentSession==pl.key)showSessionFiles(pl.key)}}
             }catch(e:Exception){runOnUiThread{if(!isDestroyed)toast(e.message?:"Import impossible")}}finally{tmp?.delete()}}.start();return}
+        if(request==308){
+            val nbId=pendingNotebookFileTarget; pendingNotebookFileTarget=null
+            if(result!=RESULT_OK||uri==null||nbId==null)return
+            toast("Extraction de la source en cours…")
+            Thread {
+                var tmp:File?=null
+                try {
+                    var name="source.txt"
+                    contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())name=it.getString(0)?:name}
+                    name=File(name.replace('\\','/')).name.filter{it.code>=32}.trim().trim('.').take(150).ifBlank{"source.txt"}
+                    val f=File.createTempFile("nb-src-",".tmp",transferDir); tmp=f
+                    val input=contentResolver.openInputStream(uri)?:throw java.io.IOException("Fichier illisible")
+                    input.use{src->f.outputStream().use{out->val buf=ByteArray(65536);var total=0L;while(true){val n=src.read(buf);if(n<0)break;total+=n;if(total>40L*1024*1024)throw IllegalArgumentException("Limite : 40 Mio");out.write(buf,0,n)}}}
+                    val res=JSONObject(py.callAttr("notebook_add_file",nbId,name,f.absolutePath).toString())
+                    runOnUiThread{
+                        if(!isFinishing&&!isDestroyed){
+                            if(res.optBoolean("ok")){toast("Source ajoutée : $name");showNotebook(nbId,"sources")}
+                            else toast(res.optString("error","Import impossible"))
+                        }
+                    }
+                } catch(e:Exception){
+                    runOnUiThread{if(!isFinishing&&!isDestroyed)toast(e.message?:"Import impossible")}
+                } finally { tmp?.delete() }
+            }.start()
+            return
+        }
         if(request==302 && result==RESULT_OK && uri!=null) {
             val id=pickerSession ?: return
             pickerSession=null
@@ -2614,113 +3731,559 @@ class MainActivity : Activity() {
         }
         group.addView(row)
     }
-    private fun showSettings() {
-        screen = "settings"; currentSession = null; frame()
-        root.addView(topBar("Paramètres", "Préférences et environnement")); root.addView(separator())
+    private fun formatRelativeDeviceTime(ts: com.google.firebase.Timestamp?): String {
+        val ms = ts?.toDate()?.time ?: return "À l’instant"
+        val diffMin = ((System.currentTimeMillis() - ms) / 60_000L).coerceAtLeast(0L)
+        return when {
+            diffMin < 2L -> "Actif maintenant"
+            diffMin < 60L -> "Il y a $diffMin min"
+            diffMin < 1440L -> "Il y a ${diffMin / 60L} h"
+            else -> android.text.format.DateFormat.format("dd MMM · HH:mm", ms).toString()
+        }
+    }
+
+    private fun showConnectedDevices() {
+        screen = "devices"; currentSession = null; frame()
+        val firebaseUser = NemesisAuthManager.currentUser()
+        val thisDeviceId = DeviceIdentity.id(this)
+
+        root.addView(topBar("Appareils connectés", "Sessions liées à votre compte Google")); root.addView(separator())
         val (_, body) = scrollArea(18)
         body.addView(gap(4))
 
-        // Claude-style profile / plan banner card
-        val profile = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16))
+        // Account summary card with Google avatar
+        val acctCard = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             background = shape(white, 18, line)
         }
-        val displayName = StudioDesign.userName.ifBlank { "NEMESIS" }
-        val displayRole = StudioDesign.userRole.ifBlank { if (StudioDesign.userName.isNotBlank()) "Profil personnalisé" else "Espace de travail personnel" }
-        if (StudioDesign.userName.isNotBlank()) {
-            profile.addView(StudioDesign.monogramBadge(this, StudioDesign.profileInitial(), StudioDesign.onClay, primary, 48, 14), LinearLayout.LayoutParams(dp(48), dp(48)))
-        } else {
-            profile.addView(NemesisEagleMark(this, ambientIdle = true), LinearLayout.LayoutParams(dp(50), dp(50)))
+        val acctName = StudioDesign.userName.ifBlank { firebaseUser?.displayName.orEmpty().ifBlank { "Compte Google" } }
+        val acctInitial = acctName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: StudioDesign.profileInitial()
+        acctCard.addView(
+            ProfileAvatar.create(
+                context = this,
+                photoUrl = firebaseUser?.photoUrl?.toString(),
+                fallbackInitial = acctInitial,
+                sizeDp = 44,
+                radiusDp = 99,
+                description = "Photo de profil de $acctName"
+            ),
+            LinearLayout.LayoutParams(dp(44), dp(44))
+        )
+        acctCard.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
+        val activeCount = connectedDevices.count { it.status == "active" }
+        acctCard.addView(column().apply {
+            addView(label(acctName, 15f, strong, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+            addView(gap(2))
+            addView(label(firebaseUser?.email.orEmpty().ifBlank { "Compte synchronisé" }, 12f, muted).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        acctCard.addView(StudioDesign.badge(this, "$activeCount actif${if (activeCount > 1) "s" else ""}", success, successTint))
+        body.addView(acctCard)
+        body.addView(gap(16))
+
+        // Refresh button row
+        val headerActions = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        headerActions.addView(eyebrow("SESSIONS ENREGISTRÉES").apply { setPadding(dp(4), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+        val refreshBtn = action("Actualiser", surfaceWarm, strong) {
+            devicesLoading = true
+            showConnectedDevices()
+            authScope.launch {
+                val res = withContext(Dispatchers.IO) { cloudRepo.fetchDevices() }
+                devicesLoading = false
+                res.onSuccess { list ->
+                    connectedDevices = list
+                    connectedDevicesCount = list.count { it.status == "active" }
+                }.onFailure { err ->
+                    toast("Impossible d’actualiser : ${err.localizedMessage ?: "erreur réseau"}")
+                }
+                if (!isFinishing && !isDestroyed && screen == "devices") showConnectedDevices()
+            }
         }
+        headerActions.addView(refreshBtn)
+        body.addView(headerActions)
+        body.addView(gap(8))
+
+        if (devicesLoading && connectedDevices.isEmpty()) {
+            val loadingCard = LinearLayout(this).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(26), dp(20), dp(26))
+                background = shape(white, 16, line)
+                addView(ProgressBar(this@MainActivity).apply { isIndeterminate = true }, LinearLayout.LayoutParams(dp(22), dp(22)))
+                addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(12), 1))
+                addView(label("Chargement des appareils…", 13.5f, muted))
+            }
+            body.addView(loadingCard)
+        } else if (connectedDevices.isEmpty()) {
+            val emptyCard = column().apply {
+                setPadding(dp(20), dp(24), dp(20), dp(24))
+                background = shape(white, 16, line)
+                gravity = Gravity.CENTER_HORIZONTAL
+                addView(label("Aucun autre appareil détecté", 15f, strong, true))
+                addView(gap(4))
+                addView(label("Cet appareil sera affiché dès que la connexion au cloud est confirmée.", 12.5f, muted).apply { gravity = Gravity.CENTER })
+            }
+            body.addView(emptyCard)
+        } else {
+            val listGroup = column().apply { background = shape(white, 16, line) }
+            val sorted = connectedDevices.sortedWith(
+                compareByDescending<CloudDeviceSession> { it.deviceId == thisDeviceId }
+                    .thenByDescending { it.status == "active" }
+                    .thenByDescending { it.lastActiveAt?.toDate()?.time ?: 0L }
+            )
+            sorted.forEachIndexed { idx, dev ->
+                if (idx > 0) listGroup.addView(StudioDesign.divider(this, 16))
+                val isCurrent = dev.deviceId == thisDeviceId
+                val isActive = dev.status == "active"
+                val cardRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(13), dp(14), dp(13))
+                }
+                cardRow.addView(
+                    StudioDesign.iconBadge(
+                        this,
+                        if (isCurrent) "shield" else "layers",
+                        if (isActive) primary else muted,
+                        if (isActive) pale else surfaceWarm,
+                        40, 20, 12
+                    ),
+                    LinearLayout.LayoutParams(dp(40), dp(40))
+                )
+                cardRow.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
+                val info = column().apply {
+                    val titleRow = LinearLayout(this@MainActivity).apply { gravity = Gravity.CENTER_VERTICAL }
+                    val hasBadge = isCurrent || !isActive
+                    titleRow.addView(
+                        label(dev.deviceName.ifBlank { "Appareil Android" }, 14.5f, strong, true).apply {
+                            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                        },
+                        if (hasBadge) LinearLayout.LayoutParams(0, -2, 1f) else LinearLayout.LayoutParams(-2, -2)
+                    )
+                    if (isCurrent) {
+                        titleRow.addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(8), 1))
+                        titleRow.addView(StudioDesign.badge(this@MainActivity, "CET APPAREIL", primary, pale))
+                    } else if (!isActive) {
+                        titleRow.addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(8), 1))
+                        titleRow.addView(StudioDesign.badge(this@MainActivity, "DÉCONNECTÉ", muted, surfaceWarm))
+                    }
+                    addView(titleRow)
+                    addView(gap(3))
+                    val osLine = buildString {
+                        if (dev.androidVersion.isNotBlank()) append("Android ${dev.androidVersion}")
+                        if (dev.appVersion.isNotBlank()) { if (isNotEmpty()) append(" · "); append("v${dev.appVersion}") }
+                    }
+                    addView(label("$osLine · ${formatRelativeDeviceTime(dev.lastActiveAt)}", 12f, muted))
+                }
+                cardRow.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                if (!isCurrent && isActive) {
+                    val revokeBtn = action("Déconnecter", dangerTint, danger) {
+                        sheet(
+                            "Déconnecter cet appareil ?",
+                            "« ${dev.deviceName} » sera déconnecté automatiquement de votre compte Google."
+                        ) { sBody, dlg ->
+                            sBody.addView(action("Déconnecter l’appareil", dangerTint, danger) {
+                                dlg.dismiss()
+                                authScope.launch {
+                                    val r = withContext(Dispatchers.IO) { cloudRepo.revokeDevice(dev.deviceId) }
+                                    r.onSuccess { toast("Appareil déconnecté.") }
+                                        .onFailure { toast("Erreur lors de la déconnexion.") }
+                                }
+                            })
+                            sBody.addView(gap(8))
+                            sBody.addView(action("Annuler", surfaceWarm, strong) { dlg.dismiss() })
+                        }
+                    }
+                    revokeBtn.minimumHeight = dp(48)
+                    cardRow.addView(revokeBtn, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+                }
+                listGroup.addView(cardRow)
+            }
+            body.addView(listGroup)
+        }
+
+        body.addView(gap(18))
+
+        // Bulk disconnect controls
+        val otherActiveCount = connectedDevices.count { it.status == "active" && it.deviceId != thisDeviceId }
+        val securityGroup = column().apply { background = shape(white, 16, line) }
+        if (otherActiveCount > 0) {
+            settingsRow(
+                securityGroup,
+                "shield",
+                "Déconnecter les autres appareils",
+                "Fermer les $otherActiveCount autre${if (otherActiveCount > 1) "s" else ""} session${if (otherActiveCount > 1) "s" else ""} tout en gardant cet appareil",
+                click = {
+                    sheet(
+                        "Déconnecter les autres appareils ?",
+                        "Tous les autres appareils liés à votre compte seront immédiatement déconnectés."
+                    ) { sBody, dlg ->
+                        sBody.addView(action("Déconnecter ($otherActiveCount)", dangerTint, danger) {
+                            dlg.dismiss()
+                            authScope.launch {
+                                val r = withContext(Dispatchers.IO) { cloudRepo.revokeAllDevices(this@MainActivity, exceptCurrent = true) }
+                                r.onSuccess { n -> toast("$n appareil(s) déconnecté(s).") }
+                                    .onFailure { toast("Impossible de déconnecter les appareils.") }
+                            }
+                        })
+                        sBody.addView(gap(8))
+                        sBody.addView(action("Annuler", surfaceWarm, strong) { dlg.dismiss() })
+                    }
+                }
+            )
+        }
+        settingsRow(
+            securityGroup,
+            "alert",
+            "Déconnecter tous les appareils",
+            "Révoque toutes les sessions actives, y compris cet appareil",
+            addDivider = otherActiveCount > 0,
+            click = {
+                sheet(
+                    "Tout déconnecter ?",
+                    "Toutes vos sessions NEMESIS seront fermées et vous reviendrez à l’écran de connexion Google."
+                ) { sBody, dlg ->
+                    sBody.addView(action("Tout déconnecter", dangerTint, danger) {
+                        dlg.dismiss()
+                        stopDeviceWatchers()
+                        authScope.launch {
+                            withContext(Dispatchers.IO) {
+                                try { cloudRepo.revokeAllDevices(this@MainActivity, exceptCurrent = false) } catch (_: Throwable) {}
+                            }
+                            NemesisAuthManager.signOut(credentialManager, authScope) {
+                                lastSyncSummary = ""
+                                connectedDevices = emptyList()
+                                connectedDevicesCount = 0
+                                if (!isFinishing && !isDestroyed) showAuthScreen()
+                            }
+                        }
+                    })
+                    sBody.addView(gap(8))
+                    sBody.addView(action("Annuler", surfaceWarm, strong) { dlg.dismiss() })
+                }
+            }
+        )
+        body.addView(securityGroup)
+
+        body.addView(gap(14))
+        body.addView(label("La déconnexion révoque l’accès en temps réel sur les appareils ciblés dès qu’ils sont en ligne.", 12f, muted).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), dp(12))
+        })
+    }
+
+    private fun showSettings() {
+        screen = "settings"; currentSession = null; currentSettingsCategory = ""; frame()
+        root.addView(topBar("Paramètres", "Compte et préférences")); root.addView(separator())
+        val (_, body) = scrollArea(18)
+        body.addView(gap(4))
+
+        val firebaseUser = NemesisAuthManager.currentUser()
+        val displayName = StudioDesign.userName.ifBlank { firebaseUser?.displayName.orEmpty().ifBlank { "NEMESIS" } }
+        val displaySub = firebaseUser?.email?.takeIf { it.isNotBlank() }
+            ?: StudioDesign.userRole.ifBlank { "Compte cloud synchronisé" }
+        val avatarInitial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: StudioDesign.profileInitial()
+
+        // Clean Claude-style profile card with live Google avatar
+        val profile = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = touch(white, 18, line)
+            isClickable = true; isFocusable = true
+            contentDescription = "Modifier le profil"
+            setOnClickListener { editPersonalization() }
+        }
+        profile.addView(
+            ProfileAvatar.create(
+                context = this,
+                photoUrl = firebaseUser?.photoUrl?.toString(),
+                fallbackInitial = avatarInitial,
+                sizeDp = 52,
+                radiusDp = 99,
+                description = "Photo de profil de $displayName"
+            ),
+            LinearLayout.LayoutParams(dp(52), dp(52))
+        )
         profile.addView(View(this), LinearLayout.LayoutParams(dp(14), 1))
         val pText = column().apply {
             addView(displayTitle(displayName, 22f))
             addView(gap(2))
-            addView(label(displayRole, 12.5f, muted))
+            addView(label(displaySub, 12.5f, muted).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         }
         profile.addView(pText, LinearLayout.LayoutParams(0, -2, 1f))
-        profile.isClickable = true; profile.isFocusable = true
-        profile.setOnClickListener { editPersonalization() }
+        val localTest = firebaseUser == null && isLocalTestAuth()
+        profile.addView(
+            StudioDesign.badge(
+                this,
+                when {
+                    firebaseUser != null -> "CLOUD"
+                    localTest -> "TEST LOCAL"
+                    else -> "HORS LIGNE"
+                },
+                when {
+                    firebaseUser != null -> success
+                    localTest -> primary
+                    else -> muted
+                },
+                when {
+                    firebaseUser != null -> successTint
+                    localTest -> pale
+                    else -> surfaceWarm
+                }
+            )
+        )
         body.addView(profile)
-        body.addView(gap(22))
+        body.addView(gap(20))
 
         val prefs = try { JSONObject(py.callAttr("get_preferences").toString()) } catch (_: Exception) { JSONObject() }
         val memoryCount = try { JSONArray(py.callAttr("list_memory").toString()).length() } catch (_: Exception) { 0 }
         val connCount = configuredConnectorCount()
         val env = try { volumeId() } catch (_: Exception) { "none" }
-        val accessibility = AndroidComputerBridge.accessibilityEnabled()
-        val customPreview = prefs.optString("custom_instructions").trim().take(60)
+        val curEng = InferenceStore.engine(this)
 
-        settingsSection(body, "APPARENCE") { g ->
-            val darkSwitch = Switch(this).apply {
-                isChecked = StudioDesign.isDark; contentDescription = "Activer le mode sombre"
-                setOnCheckedChangeListener { _, checked ->
-                    StudioDesign.setDarkMode(this@MainActivity, checked)
-                    applyThemeAndRebuild { showSettings() }
-                }
-            }
-            settingsRow(g, if (StudioDesign.isDark) "moon" else "sun", "Mode sombre", if (StudioDesign.isDark) "Thème bleu nuit actif" else "Thème bleu clair actif", trailing = darkSwitch)
-            val serifSwitch = Switch(this).apply {
-                isChecked = StudioDesign.serifResponses; contentDescription = "Police serif pour les réponses"
-                setOnCheckedChangeListener { _, checked ->
-                    StudioDesign.setSerifResponses(this@MainActivity, checked)
-                    toast(if (checked) "Police éditoriale serif activée" else "Police sans-serif activée")
-                }
-            }
-            settingsRow(g, "book", "Police des réponses", if (StudioDesign.serifResponses) "Newsreader Serif (éditorial)" else "Inter Sans-serif", addDivider = true, trailing = serifSwitch)
+        val accountSub = buildString {
+            if (connectedDevicesCount > 0) append("$connectedDevicesCount appareil${if (connectedDevicesCount > 1) "s" else ""}")
+            else append("Sessions")
+            if (lastSyncSummary.isNotBlank()) { append(" · "); append(lastSyncSummary.substringAfterLast("· ").trim()) }
+            else append(" · Synchronisation cloud")
+        }
+        val appearanceSub = (if (StudioDesign.isDark) "Mode sombre" else "Mode clair") +
+            " · " + (if (StudioDesign.serifResponses) "Serif éditorial" else "Sans-serif")
+        val aiSub = when {
+            curEng == InferenceStore.TH -> "TokenHarbor · clés synchronisées"
+            InferenceStore.isCustom(curEng) -> "${InferenceStore.activeModelLabel(this)} · cloud"
+            curEng == InferenceStore.OFF -> "Aucun moteur actif"
+            else -> "${InferenceStore.title(this)} · prêt"
+        }
+        val toolsSub = if (connCount > 0) "$connCount connecteur${if (connCount > 1) "s" else ""} · MCP · Skills · Automatisations"
+            else "MCP, connecteurs, skills et automatisations"
+        val memSub = (if (prefs.optBoolean("memory_enabled", true)) "Mémoire active" else "Mémoire en pause") +
+            (if (memoryCount > 0) " · $memoryCount souvenir${if (memoryCount > 1) "s" else ""}" else "")
+        val sysSub = (if (env != "none") envTitle(env).substringBefore(" ") else "Linux inactif") +
+            " · Accessibilité · Artefacts"
+
+        settingsSection(body, "CATÉGORIES") { g ->
+            settingsRow(
+                g, "shield", "Compte & sécurité", accountSub,
+                badgeText = if (connectedDevicesCount > 0) "$connectedDevicesCount" else null,
+                badgeActive = connectedDevicesCount > 0
+            ) { showSettingsCategory("account") }
+            settingsRow(g, if (StudioDesign.isDark) "moon" else "sun", "Apparence", appearanceSub, addDivider = true) { showSettingsCategory("appearance") }
+            settingsRow(
+                g, "cpu", "Intelligence artificielle", aiSub,
+                badgeText = if (curEng != InferenceStore.OFF) "ACTIF" else null,
+                badgeActive = curEng != InferenceStore.OFF,
+                addDivider = true
+            ) { showSettingsCategory("ai") }
+            settingsRow(
+                g, "plug", "Connecteurs & outils", toolsSub,
+                badgeText = if (connCount > 0) "$connCount" else null,
+                badgeActive = connCount > 0,
+                addDivider = true
+            ) { showSettingsCategory("tools") }
+            settingsRow(
+                g, "memory", "Mémoire & personnalisation", memSub,
+                badgeText = if (memoryCount > 0) "$memoryCount" else null,
+                badgeActive = memoryCount > 0,
+                addDivider = true
+            ) { showSettingsCategory("memory") }
+            settingsRow(
+                g, "terminal", "Environnement & système", sysSub,
+                addDivider = true
+            ) { showSettingsCategory("system") }
         }
 
-        settingsSection(body, "INTELLIGENCE ARTIFICIELLE") { g ->
-            val curEng = InferenceStore.engine(this)
-            val engineSubtitle = when {
-                curEng == InferenceStore.TH -> "TokenHarbor · " + InferenceStore.selected(this).ifBlank { "à choisir" } + " · sous-agents"
-                InferenceStore.isCustom(curEng) -> "${InferenceStore.activeModelLabel(this)} · sous-agents"
-                InferenceStore.hasBundledKey() -> "${InferenceStore.title(this)} · TOKEN_HABOR prêt"
-                else -> InferenceStore.title(this)
-            }
-            settingsRow(g, "cpu", "Moteur d’inférence", engineSubtitle, badgeText = if (InferenceStore.engine(this) != InferenceStore.OFF) "ACTIF" else "INACTIF", badgeActive = InferenceStore.engine(this) != InferenceStore.OFF) {
-                startActivityForResult(Intent(this, InferenceActivity::class.java), 619)
-            }
-            settingsRow(g, "refresh", "Redémarrer le moteur DOM", "Conserve cookies et discussions sans renvoyer de message", addDivider = true) {
-                restartDomEngine()
-            }
-        }
-
-        settingsSection(body, "CONNECTEURS & OUTILS") { g ->
-            settingsRow(g, "plug", "Connecteurs & MCP", "Google Workspace, GitHub, Notion, Slack et serveurs MCP", badgeText = if (connCount > 0) "$connCount" else null, badgeActive = connCount > 0) { showConnectors() }
-            settingsRow(g, "layers", "Serveurs MCP configurés", "Ajouter, tester ou supprimer vos connexions distantes", addDivider = true) { showMcpServers() }
-            settingsRow(g, "book", "Skills disponibles", "Compétences chargées par Agent et Code", addDivider = true) { showSkills() }
-            settingsRow(g, "clock", "Automatisations", "Gérer vos tâches planifiées", addDivider = true) { showAutomations() }
-        }
-
-        settingsSection(body, "MÉMOIRE & PERSONNALISATION") { g ->
-            val profileSummary = buildString {
-                if (StudioDesign.userName.isNotBlank()) append(StudioDesign.userName)
-                if (StudioDesign.userRole.isNotBlank()) { if (isNotEmpty()) append(" · "); append(StudioDesign.userRole) }
-                if (isEmpty() && customPreview.isNotBlank()) append(customPreview)
-                if (isNotEmpty()) { append(" · "); append(StudioDesign.styleLabel()) }
-            }.ifBlank { "Nom, profil, style de réponse et accueil personnalisé" }
-            settingsRow(g, "edit", "Personnalisation & profil", profileSummary) { editPersonalization() }
-            val memSwitch = Switch(this).apply {
-                isChecked = prefs.optBoolean("memory_enabled", true); contentDescription = "Utiliser la mémoire"
-                setOnCheckedChangeListener { _, checked ->
-                    try { py.callAttr("save_preferences", prefs.optString("custom_instructions"), checked) } catch (_: Exception) {}
-                }
-            }
-            settingsRow(g, "memory", "Mémoire automatique", "Mémoriser vos préférences entre les discussions", addDivider = true, trailing = memSwitch)
-            settingsRow(g, "spark", "Gérer les souvenirs", "Modifier ou supprimer ce que NEMESIS retient", badgeText = if (memoryCount > 0) "$memoryCount" else null, badgeActive = memoryCount > 0, addDivider = true) { showMemory() }
-        }
-
-        settingsSection(body, "ENVIRONNEMENT & SYSTÈME") { g ->
-            settingsRow(g, "terminal", "Environnements Linux", "Alpine, Debian ou serveur SSH distant", badgeText = if (env != "none") envTitle(env).substringBefore(" ") else "Inactif", badgeActive = env != "none") { showExecutionEnvironments() }
-            settingsRow(g, "shield", "Contrôle des applications Android", "Service d’accessibilité facultatif pour les gestes", badgeText = if (accessibility) "ACTIF" else "INACTIF", badgeActive = accessibility, addDivider = true) { AndroidComputerBridge.openAccessibilitySettings() }
-            settingsRow(g, "files", "Fichiers & exports", "Parcourir les volumes et exporter vers Téléchargements", addDivider = true) { showFiles() }
-        }
-
-        val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "—" }
+        val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "1.0.0" }
         body.addView(label("NEMESIS · v$version", 12f, muted).apply {
             gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(14))
         })
+    }
+
+    private fun showSettingsCategory(category: String) {
+        currentSettingsCategory = category
+        screen = "settings_cat"; currentSession = null; frame()
+
+        val meta = when (category) {
+            "account" -> Triple("Compte & sécurité", "Sessions, synchronisation cloud et déconnexion", "Gérez votre compte Google, vos appareils connectés et la sauvegarde de vos données.")
+            "appearance" -> Triple("Apparence", "Thème et typographie", "Personnalisez l’ambiance visuelle et le confort de lecture de vos réponses.")
+            "ai" -> Triple("Intelligence artificielle", "Moteurs d’inférence et clés API", "Choisissez votre moteur principal ; vos clés API de fournisseurs sont sauvegardées dans le cloud.")
+            "tools" -> Triple("Connecteurs & outils", "MCP, compétences et tâches planifiées", "Reliez vos services externes et pilotez les automatisations de NEMESIS.")
+            "memory" -> Triple("Mémoire & personnalisation", "Profil et préférences", "Définissez votre style de réponse et contrôlez ce que NEMESIS retient entre vos discussions.")
+            else -> Triple("Environnement & système", "Linux, Android et artefacts", "Configurez vos environnements d’exécution, l’accessibilité et vos artefacts.")
+        }
+
+        root.addView(topBar(meta.first, meta.second)); root.addView(separator())
+        val (_, body) = scrollArea(18)
+        body.addView(gap(6))
+        body.addView(label(meta.third, 13.5f, muted))
+        body.addView(gap(16))
+
+        when (category) {
+            "account" -> {
+                val firebaseUser = NemesisAuthManager.currentUser()
+                val localTest = firebaseUser == null && isLocalTestAuth()
+                val syncSub = if (localTest) "Désactivée en mode test local" else lastSyncSummary.ifBlank { if (syncBusy) "Synchronisation en cours…" else "Discussions, projets, mémoire et clés API synchronisés" }
+                settingsSection(body, if (localTest) "MODE TEST LOCAL TEMPORAIRE" else "COMPTE GOOGLE") { g ->
+                    val acctTitle = firebaseUser?.displayName?.takeIf { it.isNotBlank() } ?: StudioDesign.userName.ifBlank { if (localTest) "Étudiant Local" else "Compte Google" }
+                    val acctSub = firebaseUser?.email.orEmpty().ifBlank { if (localTest) "Aucune synchronisation Firestore (temporaire)" else "Compte synchronisé" }
+                    settingsRow(
+                        g, "shield", acctTitle, acctSub,
+                        badgeText = when {
+                            firebaseUser != null -> "ACTIF"
+                            localTest -> "TEST LOCAL"
+                            else -> "HORS LIGNE"
+                        },
+                        badgeActive = firebaseUser != null || localTest
+                    )
+                    settingsRow(
+                        g, "layers", "Appareils connectés",
+                        if (connectedDevicesCount > 0) "$connectedDevicesCount appareil${if (connectedDevicesCount > 1) "s" else ""} actif${if (connectedDevicesCount > 1) "s" else ""} · gérer ou déconnecter"
+                        else "Voir les sessions liées à votre compte Google",
+                        badgeText = if (connectedDevicesCount > 0) "$connectedDevicesCount" else null,
+                        badgeActive = connectedDevicesCount > 0,
+                        addDivider = true
+                    ) {
+                        devicesLoading = true
+                        showConnectedDevices()
+                        authScope.launch {
+                            val r = withContext(Dispatchers.IO) { cloudRepo.fetchDevices() }
+                            devicesLoading = false
+                            r.onSuccess {
+                                connectedDevices = it
+                                connectedDevicesCount = it.count { d -> d.status == "active" }
+                            }
+                            if (!isFinishing && !isDestroyed && screen == "devices") showConnectedDevices()
+                        }
+                    }
+                }
+                settingsSection(body, "SYNCHRONISATION CLOUD") { g ->
+                    settingsRow(g, "upload", "Synchroniser maintenant", syncSub) {
+                        syncBackupAllToCloud()
+                    }
+                    settingsRow(g, "download", "Restaurer depuis le cloud", "Récupérer discussions, projets, mémoire et clés API", addDivider = true) {
+                        syncRestoreFromCloud(silent = false)
+                    }
+                }
+                settingsSection(body, "SESSION") { g ->
+                    settingsRow(g, "alert", "Se déconnecter", "Fermer cette session et revenir à la connexion Google") {
+                        performSignOut(revokeRemoteDevice = true)
+                    }
+                }
+            }
+            "appearance" -> {
+                settingsSection(body, "THÈME & LECTURE") { g ->
+                    val darkSwitch = Switch(this).apply {
+                        isChecked = StudioDesign.isDark; contentDescription = "Activer le mode sombre"
+                        setOnCheckedChangeListener { _, checked ->
+                            StudioDesign.setDarkMode(this@MainActivity, checked)
+                            syncProfileToCloud()
+                            applyThemeAndRebuild { showSettingsCategory("appearance") }
+                        }
+                    }
+                    settingsRow(g, if (StudioDesign.isDark) "moon" else "sun", "Mode sombre", if (StudioDesign.isDark) "Thème bleu nuit actif" else "Thème bleu clair actif", trailing = darkSwitch)
+                    val serifSwitch = Switch(this).apply {
+                        isChecked = StudioDesign.serifResponses; contentDescription = "Police serif pour les réponses"
+                        setOnCheckedChangeListener { _, checked ->
+                            StudioDesign.setSerifResponses(this@MainActivity, checked)
+                            syncProfileToCloud()
+                            toast(if (checked) "Police éditoriale serif activée" else "Police sans-serif activée")
+                            showSettingsCategory("appearance")
+                        }
+                    }
+                    settingsRow(g, "book", "Police des réponses", if (StudioDesign.serifResponses) "Newsreader Serif (éditorial)" else "Inter Sans-serif", addDivider = true, trailing = serifSwitch)
+                }
+            }
+            "ai" -> {
+                val curEng = InferenceStore.engine(this)
+                val engineSubtitle = when {
+                    curEng == InferenceStore.TH && InferenceStore.keySource(this) == InferenceStore.KEY_ENV ->
+                        "TokenHarbor · " + InferenceStore.selected(this).ifBlank { "chargement…" } + " · secret AI Studio actif"
+                    curEng == InferenceStore.TH -> "TokenHarbor · " + InferenceStore.selected(this).ifBlank { "à choisir" } + " · clés synchronisées"
+                    InferenceStore.isCustom(curEng) -> "${InferenceStore.activeModelLabel(this)} · clés synchronisées"
+                    InferenceStore.hasBundledKey() -> "${InferenceStore.title(this)} · secret TokenHarbor prêt"
+                    else -> "${InferenceStore.title(this)} · clés API restaurées automatiquement"
+                }
+                settingsSection(body, "MOTEURS") { g ->
+                    settingsRow(
+                        g, "cpu", "Moteur d’inférence", engineSubtitle,
+                        badgeText = if (curEng != InferenceStore.OFF) "ACTIF" else "INACTIF",
+                        badgeActive = curEng != InferenceStore.OFF
+                    ) {
+                        startActivityForResult(Intent(this, InferenceActivity::class.java), 619)
+                    }
+                    settingsRow(g, "refresh", "Redémarrer le moteur DOM", "Conserve cookies et discussions sans renvoyer de message", addDivider = true) {
+                        restartDomEngine()
+                    }
+                }
+            }
+            "tools" -> {
+                val connCount = configuredConnectorCount()
+                settingsSection(body, "INTÉGRATIONS") { g ->
+                    settingsRow(
+                        g, "plug", "Connecteurs & MCP",
+                        "Google Workspace, GitHub, Notion, Slack et serveurs MCP",
+                        badgeText = if (connCount > 0) "$connCount" else null,
+                        badgeActive = connCount > 0
+                    ) { showConnectors() }
+                    settingsRow(g, "layers", "Serveurs MCP configurés", "Ajouter, tester ou supprimer vos connexions distantes", addDivider = true) { showMcpServers() }
+                }
+                settingsSection(body, "AUTOMATISATION & COMPÉTENCES") { g ->
+                    settingsRow(g, "book", "Skills disponibles", "Compétences chargées par Agent et Code") { showSkills() }
+                    settingsRow(g, "clock", "Automatisations", "Gérer vos tâches planifiées", addDivider = true) { showAutomations() }
+                }
+            }
+            "memory" -> {
+                val prefs = try { JSONObject(py.callAttr("get_preferences").toString()) } catch (_: Exception) { JSONObject() }
+                val memoryCount = try { JSONArray(py.callAttr("list_memory").toString()).length() } catch (_: Exception) { 0 }
+                val customPreview = prefs.optString("custom_instructions").trim().take(60)
+                val profileSummary = buildString {
+                    if (StudioDesign.userName.isNotBlank()) append(StudioDesign.userName)
+                    if (StudioDesign.userRole.isNotBlank()) { if (isNotEmpty()) append(" · "); append(StudioDesign.userRole) }
+                    if (isEmpty() && customPreview.isNotBlank()) append(customPreview)
+                    if (isNotEmpty()) { append(" · "); append(StudioDesign.styleLabel()) }
+                }.ifBlank { "Nom, profil, style de réponse et accueil personnalisé" }
+                settingsSection(body, "PROFIL") { g ->
+                    settingsRow(g, "edit", "Personnalisation & profil", profileSummary) { editPersonalization() }
+                }
+                settingsSection(body, "MÉMOIRE") { g ->
+                    val memSwitch = Switch(this).apply {
+                        isChecked = prefs.optBoolean("memory_enabled", true); contentDescription = "Utiliser la mémoire"
+                        setOnCheckedChangeListener { _, checked ->
+                            try { py.callAttr("save_preferences", prefs.optString("custom_instructions"), checked) } catch (_: Exception) {}
+                            syncProfileToCloud()
+                        }
+                    }
+                    settingsRow(g, "memory", "Mémoire automatique", "Mémoriser vos préférences entre les discussions", trailing = memSwitch)
+                    settingsRow(
+                        g, "spark", "Gérer les souvenirs", "Modifier ou supprimer ce que NEMESIS retient",
+                        badgeText = if (memoryCount > 0) "$memoryCount" else null,
+                        badgeActive = memoryCount > 0,
+                        addDivider = true
+                    ) { showMemory() }
+                }
+            }
+            else -> {
+                val env = try { volumeId() } catch (_: Exception) { "none" }
+                val accessibility = AndroidComputerBridge.accessibilityEnabled()
+                settingsSection(body, "EXÉCUTION") { g ->
+                    settingsRow(
+                        g, "terminal", "Environnements Linux", "Alpine, Debian ou serveur SSH distant",
+                        badgeText = if (env != "none") envTitle(env).substringBefore(" ") else "Inactif",
+                        badgeActive = env != "none"
+                    ) { showExecutionEnvironments() }
+                    settingsRow(
+                        g, "shield", "Contrôle des applications Android", "Service d’accessibilité facultatif pour les gestes",
+                        badgeText = if (accessibility) "ACTIF" else "INACTIF",
+                        badgeActive = accessibility,
+                        addDivider = true
+                    ) { AndroidComputerBridge.openAccessibilitySettings() }
+                }
+                settingsSection(body, "BIBLIOTHÈQUE") { g ->
+                    settingsRow(
+                        g, "layers", "Artefacts & fichiers",
+                        "Les gros fichiers binaires (> 1 Mo) restent locaux sans Firebase Storage"
+                    ) { showFiles() }
+                }
+            }
+        }
     }
     private fun executionState() = JSONObject(py.callAttr("environment_status").toString())
     private fun formatBytes(bytes: Long): String {
@@ -3360,6 +4923,7 @@ class MainActivity : Activity() {
                 try {
                     py.callAttr("save_preferences", merged, prefs.optBoolean("memory_enabled", true))
                 } catch (_: Exception) {}
+                syncProfileToCloud()
                 dialog.dismiss()
                 toast(if (StudioDesign.userName.isNotBlank()) "Profil enregistré · Bienvenue ${StudioDesign.userName} !" else "Personnalisation enregistrée")
                 refreshCurrentScreen()
@@ -3476,5 +5040,376 @@ class MainActivity : Activity() {
             body.addView(action("Effacer la configuration",Color.TRANSPARENT,danger) { SshBridge.clear(); dialog.dismiss(); showSettings() })
         }
     }
+    // ---- Study / Notebooks (NotebookLM-inspired) ---------------------------------
+    private fun resolveStudyEngineConfig(): JSONObject {
+        val out = JSONObject()
+        val eng = InferenceStore.engine(this)
+        try {
+            when {
+                eng == InferenceStore.TH -> {
+                    out.put("base_url", "https://tokenharbor.ai/v1")
+                    out.put("model", InferenceStore.activeTokenHarborFallbackModel(this))
+                    if (InferenceStore.hasKey(this)) {
+                        out.put("api_key", InferenceStore.readTokenHarborKey(this, InferenceStore.revision(this)))
+                    }
+                }
+                InferenceStore.isCustom(eng) -> {
+                    val p = InferenceStore.customProvider(this, eng)
+                    if (p != null) {
+                        out.put("base_url", p.optString("base_url"))
+                        out.put("model", p.optString("model"))
+                        out.put("api_key", InferenceStore.readCustomKey(this, eng))
+                    }
+                }
+                else -> {
+                    // Fallback transparently if TokenHarbor secret or saved key is available
+                    if (InferenceStore.hasKey(this)) {
+                        out.put("base_url", "https://tokenharbor.ai/v1")
+                        out.put("model", InferenceStore.activeTokenHarborFallbackModel(this))
+                        out.put("api_key", InferenceStore.readTokenHarborKey(this, InferenceStore.revision(this)))
+                    } else {
+                        val firstCustom = InferenceStore.customProviders(this).firstOrNull()
+                        if (firstCustom != null) {
+                            val cid = firstCustom.optString("id")
+                            out.put("base_url", firstCustom.optString("base_url"))
+                            out.put("model", firstCustom.optString("model"))
+                            out.put("api_key", InferenceStore.readCustomKey(this, cid))
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        return out
+    }
+
+    private fun showStudyHub() {
+        screen = "study"
+        currentSession = null
+        currentNotebookId = null
+        frame()
+        root.addView(topBar("Étude", "Notebooks & Studio IA"))
+        root.addView(separator())
+        if (InferenceStore.hasBundledKey() && (InferenceStore.engine(this) != InferenceStore.TH || InferenceStore.selected(this).isBlank())) {
+            autoConnectTokenHarborSecret(forceRefresh = true)
+        }
+        val (_, body) = scrollArea(18)
+        StudyNotebookView.buildHub(
+            activity = this,
+            py = py,
+            body = body,
+            onOpenNotebook = { nid -> showNotebook(nid, "sources") },
+            onCreateDialog = { pTitle, pSubj -> notebookCreateOrEditDialog(null, pTitle, pSubj, "", "clay") },
+            onNotebookOptions = { nb -> notebookOptionsSheet(nb) },
+            onOpenAiSettings = {
+                if (InferenceStore.hasBundledKey() && InferenceStore.engine(this) != InferenceStore.TH) {
+                    toast("Connexion au secret TokenHarbor…")
+                    autoConnectTokenHarborSecret(forceRefresh = true)
+                } else {
+                    startActivityForResult(Intent(this, InferenceActivity::class.java), 619)
+                }
+            }
+        )
+    }
+
+    private fun showNotebook(nid: String, tab: String = currentNotebookTab) {
+        screen = "notebook"
+        currentSession = null
+        currentNotebookId = nid
+        currentNotebookTab = tab
+        frame()
+        val nbObj = try { JSONObject(py.callAttr("notebook_get", nid).toString()).optJSONObject("notebook") } catch (_: Throwable) { null }
+        val nbTitle = nbObj?.optString("title").orEmpty().ifBlank { "Notebook" }
+        val nbSub = nbObj?.optString("subject").orEmpty().ifBlank { "Assistant d’étude" }
+        root.addView(topBar(nbTitle, nbSub))
+        root.addView(separator())
+        val container = column()
+        if (isWideLayout()) {
+            val stage = FrameLayout(this)
+            stage.addView(container, FrameLayout.LayoutParams(wideContentWidthPx(), -1, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            root.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+        } else {
+            root.addView(container, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        StudyNotebookView.buildWorkspace(
+            activity = this,
+            py = py,
+            container = container,
+            notebookId = nid,
+            activeTab = tab,
+            markwon = markdown,
+            engineCfgProvider = { resolveStudyEngineConfig() },
+            onTabChanged = { newTab -> showNotebook(nid, newTab) },
+            onPickFile = {
+                pendingNotebookFileTarget = nid
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                try { startActivityForResult(intent, 308) } catch (_: Throwable) { toast("Sélecteur de fichiers indisponible.") }
+            },
+            onAddNoteSheet = { notebookAddNoteSheet(nid) },
+            onSearchWebSheet = { notebookSearchWebSheet(nid) },
+            onAddUrlSheet = { notebookAddUrlSheet(nid) },
+            onPreviewSource = { src -> notebookPreviewSourceSheet(nid, src) },
+            onOpenStudioOptions = { st, onGo -> notebookStudioOptionsSheet(st, onGo) },
+            onOpenAiSettings = { startActivityForResult(Intent(this, InferenceActivity::class.java), 619) },
+            onReload = { showNotebook(nid, currentNotebookTab) },
+            onDownloadArtifact = { art -> downloadStudioArtifact(art) }
+        )
+    }
+
+    private fun downloadStudioArtifact(artifact: JSONObject) {
+        val kind = artifact.optString("kind")
+        if (kind == "audio_overview") toast("Préparation du fichier audio…")
+        else toast("Préparation du téléchargement…")
+        val appCtx = applicationContext
+        Thread {
+            val bundle = try {
+                NotebookStudioViewer.prepareDownloadFile(appCtx, artifact, cacheDir)
+            } catch (_: Throwable) {
+                null
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) { bundle?.file?.delete(); return@runOnUiThread }
+                if (bundle == null) { toast("Export impossible pour cet artefact."); return@runOnUiThread }
+                pendingStudioDownload = bundle
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = bundle.mimeType
+                    putExtra(Intent.EXTRA_TITLE, bundle.filename)
+                }
+                try {
+                    startActivityForResult(intent, reqStudioDownload)
+                } catch (_: Throwable) {
+                    bundle.file.delete()
+                    pendingStudioDownload = null
+                    toast("Sélecteur d’enregistrement indisponible.")
+                }
+            }
+        }.start()
+    }
+
+    private fun notebookCreateOrEditDialog(existingId: String?, titlePrefill: String, subjectPrefill: String, descPrefill: String, accentPrefill: String) {
+        val isEdit = existingId != null
+        sheet(if (isEdit) "Renommer le notebook" else "Nouveau notebook", "Rassemble tes cours et documents autour d’un thème précis.") { body, dialog ->
+            val titleInput = formField("Ex. : Biologie cellulaire — L2", titlePrefill)
+            val subjInput = formField("Matière / catégorie (optionnel)", subjectPrefill)
+            val descInput = formField("Objectif d’étude (optionnel)", descPrefill, multiline = true)
+            var chosenAccent = accentPrefill.ifBlank { "clay" }
+            val accents = listOf("clay" to "Bleu", "teal" to "Sarcelle", "indigo" to "Indigo", "amber" to "Ambre", "rose" to "Corail")
+            val accentRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            fun renderAccents() {
+                accentRow.removeAllViews()
+                for ((key, lbl) in accents) {
+                    val sel = key == chosenAccent
+                    val chip = label(lbl, 12f, if (sel) StudioDesign.onClay else inkSoft, sel).apply {
+                        gravity = Gravity.CENTER; minHeight = dp(48); setPadding(dp(12), dp(8), dp(12), dp(8))
+                        background = touch(if (sel) primary else surfaceWarm, 99, if (sel) null else line)
+                        isClickable = true; isFocusable = true
+                        setOnClickListener { chosenAccent = key; renderAccents() }
+                    }
+                    accentRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+                }
+            }
+            renderAccents()
+            val accentScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(accentRow) }
+
+            body.addView(titleInput); body.addView(gap(8))
+            body.addView(subjInput); body.addView(gap(8))
+            body.addView(descInput); body.addView(gap(10))
+            body.addView(eyebrow("COULEUR DU NOTEBOOK")); body.addView(gap(6))
+            body.addView(accentScroll); body.addView(gap(14))
+            body.addView(action(if (isEdit) "Enregistrer" else "Créer le notebook", primary, StudioDesign.onClay) {
+                val t = titleInput.text?.toString()?.trim().orEmpty()
+                if (t.isBlank()) { toast("Donne un titre à ton notebook."); return@action }
+                val res = JSONObject(
+                    if (isEdit) py.callAttr("notebook_rename", existingId, t, subjInput.text?.toString().orEmpty(), descInput.text?.toString().orEmpty()).toString()
+                    else py.callAttr("notebook_create", t, subjInput.text?.toString().orEmpty(), descInput.text?.toString().orEmpty(), chosenAccent, "N").toString()
+                )
+                if (res.optBoolean("ok")) {
+                    dialog.dismiss()
+                    if (isEdit) showNotebook(existingId!!, currentNotebookTab)
+                    else showNotebook(res.getString("id"), "sources")
+                } else toast(res.optString("error", "Erreur"))
+            })
+        }
+    }
+
+    private fun notebookOptionsSheet(nb: JSONObject) {
+        val nid = nb.optString("id")
+        sheet(nb.optString("title", "Notebook"), "Gérer ce notebook d’étude.") { body, dialog ->
+            body.addView(sheetRow("Ouvrir", "Accéder aux sources, au chat et au studio", "graduation") {
+                dialog.dismiss(); showNotebook(nid, "sources")
+            }); body.addView(gap(8))
+            body.addView(sheetRow("Renommer / modifier", "Changer le titre ou la matière", "edit") {
+                dialog.dismiss()
+                notebookCreateOrEditDialog(nid, nb.optString("title"), nb.optString("subject"), nb.optString("description"), nb.optString("accent", "clay"))
+            }); body.addView(gap(8))
+            body.addView(sheetRow("Effacer l’historique du chat", "Conserve toutes les sources et artefacts", "refresh") {
+                dialog.dismiss()
+                py.callAttr("notebook_clear_chat", nid)
+                toast("Conversation réinitialisée")
+                if (screen == "notebook" && currentNotebookId == nid) showNotebook(nid, "chat")
+            }); body.addView(gap(8))
+            body.addView(action("Supprimer ce notebook", Color.TRANSPARENT, danger) {
+                dialog.dismiss()
+                py.callAttr("notebook_delete", nid)
+                toast("Notebook supprimé")
+                showStudyHub()
+            })
+        }
+    }
+
+    private fun notebookAddNoteSheet(nid: String) {
+        sheet("Coller une note / un cours", "Ajoute directement un texte, un résumé ou un chapitre.") { body, dialog ->
+            val titleIn = formField("Titre de la note (ex. : Chapitre 2)")
+            val contentIn = formField("Colle ici le texte de ton cours…", multiline = true).apply { minHeight = dp(160); gravity = Gravity.TOP }
+            body.addView(titleIn); body.addView(gap(8))
+            body.addView(contentIn); body.addView(gap(12))
+            body.addView(action("Ajouter aux sources", primary, StudioDesign.onClay) {
+                val res = JSONObject(py.callAttr("notebook_add_note", nid, titleIn.text?.toString().orEmpty(), contentIn.text?.toString().orEmpty()).toString())
+                if (res.optBoolean("ok")) {
+                    dialog.dismiss(); toast("Note ajoutée")
+                    showNotebook(nid, "sources")
+                } else toast(res.optString("error", "Contenu vide"))
+            })
+        }
+    }
+
+    private fun notebookAddUrlSheet(nid: String) {
+        sheet("Ajouter une source Web", "Importe le texte d’une page HTTPS publique (cours, article, documentation).") { body, dialog ->
+            val urlIn = formField("https://…")
+            val feedback = label("", 12.5f, muted).apply { visibility = View.GONE }
+            body.addView(urlIn); body.addView(gap(8)); body.addView(feedback); body.addView(gap(10))
+            body.addView(action("Importer la page", primary, StudioDesign.onClay) {
+                val u = urlIn.text?.toString()?.trim().orEmpty()
+                if (!u.startsWith("https://")) { feedback.visibility = View.VISIBLE; feedback.setTextColor(danger); feedback.text = "Saisis une URL HTTPS valide."; return@action }
+                feedback.visibility = View.VISIBLE; feedback.setTextColor(muted); feedback.text = "Lecture de la page…"
+                Thread {
+                    val res = try { JSONObject(py.callAttr("notebook_add_web_source", nid, u, "").toString()) }
+                        catch (e: Throwable) { JSONObject().put("ok", false).put("error", e.message ?: "Erreur") }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (res.optBoolean("ok")) {
+                            if (dialog.isShowing) dialog.dismiss()
+                            toast("Source Web importée")
+                            showNotebook(nid, "sources")
+                        } else {
+                            feedback.setTextColor(danger); feedback.text = res.optString("error", "Import impossible")
+                        }
+                    }
+                }.start()
+            })
+        }
+    }
+
+    private fun notebookSearchWebSheet(nid: String) {
+        sheet("Rechercher des sources", "Découvre des pages Web fiables sur ton sujet et importe-les en 1 clic.") { body, dialog ->
+            val queryIn = formField("Ex. : photosynthèse cours biologie")
+            val resultsHost = column()
+            val statusLbl = label("", 12.5f, muted).apply { visibility = View.GONE }
+            body.addView(queryIn); body.addView(gap(8))
+            body.addView(action("Lancer la recherche", primary, StudioDesign.onClay) {
+                val q = queryIn.text?.toString()?.trim().orEmpty()
+                if (q.isBlank()) { toast("Saisis un sujet à rechercher."); return@action }
+                statusLbl.visibility = View.VISIBLE; statusLbl.text = "Recherche sur le Web…"
+                resultsHost.removeAllViews()
+                Thread {
+                    val res = try { JSONObject(py.callAttr("notebook_search_sources", q, 6).toString()) }
+                        catch (e: Throwable) { JSONObject().put("ok", false).put("error", e.message ?: "Erreur") }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                        if (!res.optBoolean("ok")) {
+                            statusLbl.setTextColor(danger); statusLbl.text = res.optString("error", "Recherche impossible")
+                            return@runOnUiThread
+                        }
+                        val arr = res.optJSONArray("results") ?: JSONArray()
+                        statusLbl.setTextColor(muted)
+                        statusLbl.text = if (arr.length() == 0) "Aucun résultat trouvé." else "${arr.length()} source${if (arr.length() > 1) "s" else ""} trouvée${if (arr.length() > 1) "s" else ""} :"
+                        for (i in 0 until arr.length()) {
+                            val item = arr.getJSONObject(i)
+                            val title = item.optString("title")
+                            val url = item.optString("url")
+                            val card = column().apply {
+                                setPadding(dp(12), dp(10), dp(12), dp(10))
+                                background = touch(surfaceWarm, 13, line)
+                                addView(label(title, 13.5f, strong, true).apply { maxLines = 2 })
+                                addView(gap(2))
+                                addView(label(url, 11f, primary).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                                if (item.optString("snippet").isNotBlank()) {
+                                    addView(gap(3))
+                                    addView(label(item.optString("snippet"), 11.5f, muted).apply { maxLines = 2 })
+                                }
+                                addView(gap(6))
+                                addView(action("＋  Importer cette source", pale, primary) {
+                                    toast("Importation en cours…")
+                                    Thread {
+                                        val imp = try { JSONObject(py.callAttr("notebook_add_web_source", nid, url, title).toString()) }
+                                            catch (e: Throwable) { JSONObject().put("ok", false).put("error", e.message ?: "Erreur") }
+                                        runOnUiThread {
+                                            if (isFinishing || isDestroyed) return@runOnUiThread
+                                            if (imp.optBoolean("ok")) {
+                                                toast("Importée : $title")
+                                                showNotebook(nid, "sources")
+                                            } else toast(imp.optString("error", "Import impossible"))
+                                        }
+                                    }.start()
+                                })
+                            }
+                            resultsHost.addView(card)
+                            resultsHost.addView(gap(8))
+                        }
+                    }
+                }.start()
+            })
+            body.addView(gap(8)); body.addView(statusLbl); body.addView(gap(8)); body.addView(resultsHost)
+        }
+    }
+
+    private fun notebookPreviewSourceSheet(nid: String, src: JSONObject) {
+        val full = try { JSONObject(py.callAttr("notebook_get_source", nid, src.optString("id")).toString()).optJSONObject("source") } catch (_: Throwable) { null }
+        val text = full?.optString("content") ?: src.optString("preview")
+        sheet(src.optString("title", "Source"), "${src.optInt("char_count", 0)} caractères · ${src.optString("kind")}") { body, _ ->
+            body.addView(label(text.take(6000) + if (text.length > 6000) "\n\n[…aperçu limité à 6 000 caractères…]" else "", 13f, inkSoft).apply {
+                setTextIsSelectable(true)
+            })
+        }
+    }
+
+    private fun notebookStudioOptionsSheet(type: StudyNotebookView.StudioType, onStart: (prompt: String, count: Int) -> Unit) {
+        sheet(type.title, "${type.subtitle}. Des sous-agents vont lire tes sources actives puis créer cet artefact.") { body, dialog ->
+            val promptIn = formField("Consigne personnalisée (optionnel, ex. : niveau débutant, insister sur les formules…)", multiline = true)
+            var count = if (type.key == "quiz") 8 else 12
+            body.addView(promptIn); body.addView(gap(10))
+            if (type.key in setOf("quiz", "flashcards")) {
+                val countRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                val choices = if (type.key == "quiz") listOf(5, 8, 12, 15) else listOf(8, 12, 16, 20)
+                fun buildCounts() {
+                    countRow.removeAllViews()
+                    for (n in choices) {
+                        val sel = n == count
+                        val c = label("$n", 13f, if (sel) StudioDesign.onClay else inkSoft, sel).apply {
+                            gravity = Gravity.CENTER; minHeight = dp(48); setPadding(dp(16), dp(8), dp(16), dp(8))
+                            background = touch(if (sel) primary else surfaceWarm, 99, if (sel) null else line)
+                            isClickable = true; isFocusable = true
+                            setOnClickListener { count = n; buildCounts() }
+                        }
+                        countRow.addView(c, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+                    }
+                }
+                body.addView(eyebrow(if (type.key == "quiz") "NOMBRE DE QUESTIONS" else "NOMBRE DE FICHES"))
+                body.addView(gap(6))
+                buildCounts()
+                body.addView(countRow)
+                body.addView(gap(12))
+            }
+            body.addView(action("Lancer les sous-agents →", primary, StudioDesign.onClay) {
+                val p = promptIn.text?.toString()?.trim().orEmpty()
+                dialog.dismiss()
+                onStart(p, count)
+            })
+        }
+    }
+
     private fun toast(message:String) { Toast.makeText(this,message.take(300),Toast.LENGTH_LONG).show() }
 }

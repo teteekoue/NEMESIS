@@ -20,6 +20,7 @@ PROJECT = {'project_memory_'+n for n in ('search','add','update','delete')}
 AUTO = {'automation_'+n for n in ('now','list','schedule','cancel','pause','resume','delete')}
 FILES = {'list_dir','glob','grep','read_file','write_file','append','edit'}
 GOOGLE = {'google_drive_search','google_drive_read','google_doc_create','google_sheet_create'}
+GITHUB = {'github_list_repos','github_search_code','github_get_file','github_list_issues','github_create_issue','github_list_prs','github_get_pr'}
 SPECS = {
     'read_lines':fn('Lit une plage de lignes numérotées d’un fichier texte ; start commence à 1.','path','start count',start='integer',count='integer'),
     'analyze_csv':fn('Compte les lignes et les valeurs manquantes ; calcule les sommes des colonnes numériques. En-tête requis.','path','delimiter',delimiter=(',',';','\t')),
@@ -54,7 +55,7 @@ SPECS = {
     'mcp_list':fn('Liste les serveurs MCP configurés, sans identifiants de connexion.'),
     'mcp_tools':fn('Liste les outils fournis par un serveur MCP configuré.','server'),
     'mcp_call':fn('Appelle un outil découvert sur le serveur MCP choisi.','server name arguments',arguments={'type':'object','additionalProperties':True}),
-    'android_device':fn('Pilotage Android. Lis d’abord le skill android-computer-use ; respecte les permissions et les refus.','action','package text title query url direction x y x1 y1 x2 y2 duration_ms',action=('list_apps','launch_app','open_url','share_text','accessibility_status','ui_snapshot','click_text','long_click_text','type_text','scroll','tap','swipe','back','home','recents','notifications'),**{k:'number' for k in ('x','y','x1','y1','x2','y2')},duration_ms='integer'),
+    'android_device':fn('Pilotage Android rapide. launch_app accepte un package OU un nom d’app. Les actions retournent déjà un écran compact (snapshot=true). batch enchaîne plusieurs étapes en un seul appel.','action','package text target title query url direction x y x1 y1 x2 y2 duration_ms wait_ms timeout_ms max_nodes submit snapshot compact steps refresh',action=('list_apps','launch_app','open_url','share_text','accessibility_status','ui_snapshot','click_text','long_click_text','type_text','click_and_type','wait_text','scroll','tap','swipe','back','home','recents','notifications','batch'),**{k:'number' for k in ('x','y','x1','y1','x2','y2')},duration_ms='integer',wait_ms='integer',timeout_ms='integer',max_nodes='integer',submit='boolean',snapshot='boolean',compact='boolean',refresh='boolean',steps={'type':'array','items':{'type':'object'}}),
     'automation_now':fn('Lit la date, l’heure et le fuseau de l’appareil.'),
     'automation_schedule':fn('Programme une tâche explicitement demandée dans cette discussion ; run_at est ISO 8601 avec fuseau.','title prompt run_at','repeat',repeat=('none','daily','weekly')),
     'automation_list':fn('Liste les automatisations de cette discussion.'),
@@ -65,6 +66,13 @@ SPECS = {
     'google_drive_read':fn('Lit le texte d’un fichier Drive trouvé.','file_id'),
     'google_doc_create':fn('Crée le document demandé sur le compte connecté.','title content'),
     'google_sheet_create':fn('Crée un tableur sur le compte connecté.','title rows',rows={'type':'array','items':{'type':'array','items':{}}}),
+    'github_list_repos':fn('Liste les dépôts GitHub accessibles ou recherche des dépôts par mot-clé.','','query limit',limit='integer'),
+    'github_search_code':fn('Recherche du code sur GitHub (globalement ou dans un dépôt owner/repo).','query','repo limit',limit='integer'),
+    'github_get_file':fn('Lit le contenu texte d’un fichier dans un dépôt GitHub (owner/repo).','repo path','ref'),
+    'github_list_issues':fn('Liste les issues d’un dépôt GitHub (owner/repo).','repo','state limit',state=('open','closed','all'),limit='integer'),
+    'github_create_issue':fn('Crée une issue dans un dépôt GitHub (owner/repo) sur demande explicite.','repo title','body'),
+    'github_list_prs':fn('Liste les pull requests d’un dépôt GitHub (owner/repo).','repo','state limit',state=('open','closed','all'),limit='integer'),
+    'github_get_pr':fn('Inspecte une pull request GitHub (détails, état, diff stat et fichiers modifiés).','repo number',number='integer'),
     'subagent_run':fn('Délègue une sous-tâche précise et autonome à un sous-agent spécialisé (TokenHarbor et providers personnalisés uniquement) et retourne sa synthèse vérifiée. Idéal pour découper un travail massif, analyser plusieurs fichiers ou croiser des recherches.','role task','context profile',profile=('research','code','analysis','writer')),
     'subagent_parallel':fn('Lance jusqu’à 4 sous-agents indépendants en parallèle sur des sous-tâches distinctes (TokenHarbor et providers personnalisés uniquement) puis agrège leurs résultats.','tasks',tasks={'type':'array','items':{'type':'object','required':['role','task'],'properties':{'role':{'type':'string'},'task':{'type':'string'},'context':{'type':'string'},'profile':{'type':'string','enum':['research','code','analysis','writer']}},'additionalProperties':False}}),
     'scratchpad':fn('Bloc-notes de travail temporaire de la session pour stocker des faits, plans intermédiaires et résultats partiels lors d’une tâche complexe.','action','content',action=('get','set','append','clear')),
@@ -77,7 +85,7 @@ for prefix, unit in [('memory_','personnelle'),('project_memory_','du projet')]:
         if prefix+name in MEMORY|PROJECT: SPECS[prefix+name] = fn('Mémoire '+unit+' : '+desc,req,opt)
 
 
-def inventory(mode, *, local, ssh, public, memory, project, google, mcp, sandbox_python=False, sandbox_shell=False, public_automation=False, scheduled_turn=False, allow_subagents=False):
+def inventory(mode, *, local, ssh, public, memory, project, google, mcp, github=False, sandbox_python=False, sandbox_shell=False, public_automation=False, scheduled_turn=False, allow_subagents=False):
     if mode not in ('chat','work','code'): raise ValueError('Mode de discussion inconnu')
     names = AUTO.copy() if not public or (public_automation and mode in ('work','code')) else {'automation_now'}
     if memory and not public: names |= MEMORY
@@ -99,6 +107,7 @@ def inventory(mode, *, local, ssh, public, memory, project, google, mcp, sandbox
             if ssh: names.add('skill_sync')
             if project: names |= PROJECT
             if google and mode=='work': names |= GOOGLE
+            if github and mode in ('work','code'): names |= GITHUB
     if public and not sandbox_shell:names.discard('bash')
     if public and scheduled_turn:
         names &= {'automation_now','list_dir','glob','grep','read_file','read_lines','analyze_csv','create_document','create_spreadsheet','create_pdf','write_file','todo','scratchpad','web_search','web_fetch','code_outline','check_syntax','diff_files'}
