@@ -110,33 +110,84 @@ jobs:
         run: |
           set -euo pipefail
           KS="$RUNNER_TEMP/nemesis-signing.jks"
+          EXPECTED_SHA1=$(python3 -c 'import json; d=json.load(open("app/google-services.json")); print(next((o["android_info"]["certificate_hash"] for c in d.get("client",[]) for o in c.get("oauth_client",[]) if o.get("client_type")==1 and o.get("android_info",{}).get("certificate_hash")), "").lower())' 2>/dev/null || true)
+          EXPECTED_SHA256="f1628fd4835b9b1bc2bab6a777795233d24dfffcc6554395e1c5c922acab5eb3"
+          fp_of() {
+            keytool -list -v -keystore "$1" -storepass "$2" -alias "$3" 2>/dev/null \
+              | awk '/^SHA1:/{a=$2} /^SHA256:/{b=$2} END{print a, b}' \
+              | tr -d ':' | tr '[:upper:]' '[:lower:]'
+          }
+          emit_env() {
+            printf '%s<<NEMESIS_EOF\n%s\nNEMESIS_EOF\n' "$1" "$2" >> "$GITHUB_ENV"
+          }
+          HAS_BUNDLE=0; HAS_LEGACY=0
+          BUNDLE_SHA="" ; LEGACY_SHA=""
           if [ -n "${NEMESIS_SIGNING_BUNDLE_B64:-}" ]; then
-            echo "Using signing bundle from repository secret NEMESIS_SIGNING_BUNDLE_B64."
             printf '%s' "$NEMESIS_SIGNING_BUNDLE_B64" | base64 --decode > "$RUNNER_TEMP/signing-bundle.json"
             KS_BUNDLE="$RUNNER_TEMP/nemesis-signing.p12"
-            python3 - "$RUNNER_TEMP/signing-bundle.json" "$KS_BUNDLE" >> "$GITHUB_ENV" <<'PYEOF'
+            python3 - "$RUNNER_TEMP/signing-bundle.json" "$KS_BUNDLE" "$RUNNER_TEMP" <<'PYEOF'
           import base64, json, sys
+          from pathlib import Path
           data = json.load(open(sys.argv[1]))
-          open(sys.argv[2], "wb").write(base64.b64decode(data["keystore_b64"]))
-          def emit(name, value):
-              print("::add-mask::" + value, file=sys.stderr)
-              print(name + "<<NEMESIS_EOF")
-              print(value)
-              print("NEMESIS_EOF")
-          emit("STORE_PASSWORD", data["store_password"])
-          emit("KEY_PASSWORD", data.get("key_password") or data["store_password"])
-          emit("KEY_ALIAS", data.get("alias") or "upload")
-          emit("KEYSTORE_TYPE", data.get("store_type") or "PKCS12")
+          out = Path(sys.argv[3])
+          Path(sys.argv[2]).write_bytes(base64.b64decode(data["keystore_b64"]))
+          (out / "bundle_storepass").write_text(str(data["store_password"]))
+          (out / "bundle_keypass").write_text(str(data.get("key_password") or data["store_password"]))
+          (out / "bundle_alias").write_text(str(data.get("alias") or "upload"))
+          (out / "bundle_type").write_text(str(data.get("store_type") or "PKCS12"))
           PYEOF
+            B_STOREPASS=$(cat "$RUNNER_TEMP/bundle_storepass")
+            B_KEYPASS=$(cat "$RUNNER_TEMP/bundle_keypass")
+            B_ALIAS=$(cat "$RUNNER_TEMP/bundle_alias")
+            B_TYPE=$(cat "$RUNNER_TEMP/bundle_type")
+            echo "::add-mask::${B_STOREPASS}" >&2
+            echo "::add-mask::${B_KEYPASS}" >&2
+            HAS_BUNDLE=1
+            BUNDLE_SHA=$(fp_of "$KS_BUNDLE" "$B_STOREPASS" "$B_ALIAS" || true)
+            echo "::notice title=Signing candidate bundle::SHA1/SHA256 ${BUNDLE_SHA}"
+          fi
+          if [ -n "${NEMESIS_KEYSTORE_BASE64:-}" ]; then
+            KS_LEGACY="$RUNNER_TEMP/nemesis-signing-legacy.jks"
+            printf '%s' "$NEMESIS_KEYSTORE_BASE64" | base64 --decode > "$KS_LEGACY"
+            L_STOREPASS="${NEMESIS_KEYSTORE_PASSWORD:-}"
+            L_KEYPASS="${NEMESIS_KEY_PASSWORD:-$L_STOREPASS}"
+            L_ALIAS="${NEMESIS_KEY_ALIAS:-upload}"
+            HAS_LEGACY=1
+            LEGACY_SHA=$(fp_of "$KS_LEGACY" "$L_STOREPASS" "$L_ALIAS" || true)
+            echo "::notice title=Signing candidate legacy::SHA1/SHA256 ${LEGACY_SHA}"
+          fi
+          matches_expected() {
+            # $1 = "<sha1> <sha256>" (either may be empty)
+            set -- $1
+            { [ -n "${1:-}" ] && [ "$1" = "$EXPECTED_SHA1" ]; } || { [ -n "${2:-}" ] && [ "$2" = "$EXPECTED_SHA256" ]; }
+          }
+          CHOSEN=""
+          if [ "$HAS_LEGACY" = "1" ] && matches_expected "$LEGACY_SHA"; then
+            CHOSEN="legacy"
+          elif [ "$HAS_BUNDLE" = "1" ] && matches_expected "$BUNDLE_SHA"; then
+            CHOSEN="bundle"
+          elif [ "$HAS_BUNDLE" = "1" ]; then
+            CHOSEN="bundle"
+          elif [ "$HAS_LEGACY" = "1" ]; then
+            CHOSEN="legacy"
+          else
+            CHOSEN="ephemeral"
+          fi
+          echo "::notice title=Signing key selected::${CHOSEN} (expected SHA1 ${EXPECTED_SHA1})"
+          if [ "$CHOSEN" = "bundle" ]; then
+            echo "Using signing bundle from repository secret NEMESIS_SIGNING_BUNDLE_B64."
+            emit_env STORE_PASSWORD "$B_STOREPASS"
+            emit_env KEY_PASSWORD "$B_KEYPASS"
+            emit_env KEY_ALIAS "$B_ALIAS"
+            emit_env KEYSTORE_TYPE "$B_TYPE"
             echo "KEYSTORE_PATH=$KS_BUNDLE" >> "$GITHUB_ENV"
-          elif [ -n "${NEMESIS_KEYSTORE_BASE64:-}" ]; then
+          elif [ "$CHOSEN" = "legacy" ]; then
             echo "Using signing keystore from repository secrets (legacy 4-secret form)."
-            printf '%s' "$NEMESIS_KEYSTORE_BASE64" | base64 --decode > "$KS"
-            echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$NEMESIS_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=${NEMESIS_KEY_PASSWORD:-$NEMESIS_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=${NEMESIS_KEY_ALIAS:-upload}" >> "$GITHUB_ENV"
-            echo "KEYSTORE_TYPE=JKS" >> "$GITHUB_ENV"
+            emit_env STORE_PASSWORD "$L_STOREPASS"
+            emit_env KEY_PASSWORD "$L_KEYPASS"
+            emit_env KEY_ALIAS "$L_ALIAS"
+            emit_env KEYSTORE_TYPE "JKS"
+            echo "KEYSTORE_PATH=$KS_LEGACY" >> "$GITHUB_ENV"
           else
             echo "::warning::No signing secret: generating an EPHEMERAL CI keystore. This build cannot be installed over a build signed with another key (including the official beta.17.1)."
             keytool -genkeypair -keystore "$KS" -alias upload -keyalg RSA -keysize 2048 \
