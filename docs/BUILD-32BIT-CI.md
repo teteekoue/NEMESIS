@@ -166,6 +166,37 @@ l'arm64-v8a est vérifié statiquement (ELF/pureté/signature) et côté
 rootfs hôte, sans exécution CI possible — première installation sur
 appareil arm64 à confirmer par l'utilisateur.
 
+### Rectification Google Sign-In / connecteurs (2026-12-28)
+
+Les APK 1.0.0 du run `52200584772` installent Alpine/Debian, mais la
+connexion Google (écran de connexion **et** connecteur Google Workspace)
+échoue après le choix du compte sur appareil réel. Cause confirmée par
+les annotations du run `52243846895` : la clé persistante du bundle CI a
+
+- SHA-1 `1D:66:E0:39:5D:57:5E:88:50:C4:C6:8B:83:26:72:2C:13:19:20:B5`
+- SHA-256 `E7:BE:A7:6A:01:EC:3C:38:8C:20:AE:2C:E4:7D:48:E9:AC:3F:4A:88:81:CE:67:B6:3A:3B:12:7C:F1:DB:50:00`
+
+alors que le client OAuth Android enregistré pour `com.nemesis.apk`
+dans `app/google-services.json` (projet Firebase `nemesis-e0be2`)
+déclare `7F:19:DF:49:68:C0:68:B8:3E:34:4E:0F:86:12:82:94:B0:84:70:D2`.
+L'aperçu AI Studio fonctionnait parce qu'il est signé avec cette
+ancienne clé. Google (Credential Manager comme l'ancien `GoogleSignIn`
+des connecteurs) exige la correspondance **package + SHA-1 de la clé de
+signature** côté projet ; sans elle, le sélecteur de compte revient en
+« annulation ».
+
+Correctif requis (console Firebase du propriétaire, projet
+`nemesis-e0be2` → Paramètres du projet → Vos applications →
+`com.nemesis.apk` → Ajouter une empreinte) : enregistrer les deux
+empreintes ci-dessus, activer le fournisseur Google dans Authentication
+ainsi que les API Drive/Docs/Sheets de la connexion Workspace, puis
+redescendre le `google-services.json` mis à jour. La CI signale
+désormais tout écart SHA-1 par une annotation `Google OAuth SHA1
+mismatch` (job build) et les messages d'erreur de l'app distinguent le
+code 10 (developer error/OAuth) d'une vraie annulation (12501).
+**Ne pas livrer de build « 1.0.0 corrigée » tant que l'annotation
+mismatch est présente.**
+
 ## Validation du 2026-12-27 (run 52116633408, commit 607c660, beta.22/code 27) — preuves hôte
 
 CI ARM-only verte (host checks + build armeabi-v7a). Artefact

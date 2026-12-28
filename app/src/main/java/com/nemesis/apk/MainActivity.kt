@@ -3599,7 +3599,20 @@ class MainActivity : Activity() {
                     }
                     toast(message)
                 }
-            } else toast("Connexion Google annulée.")
+            } else {
+                val status = try {
+                    GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException::class.java)
+                    null
+                } catch(e:Exception) {
+                    (e as? com.google.android.gms.common.api.ApiException)?.statusCode
+                }
+                toast(when(status) {
+                    10 -> "OAuth Google mal configuré : ajoute le package com.nemesis.apk et le SHA-1 de signature dans Google Cloud Console."
+                    12501 -> "Connexion Google annulée."
+                    null -> "Connexion Google annulée."
+                    else -> "Connexion Google échouée (code $status)."
+                })
+            }
             return
         }
         val uri=data?.data

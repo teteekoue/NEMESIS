@@ -12,6 +12,9 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialProviderException
+import androidx.credentials.exceptions.GetCredentialUnknownException
+import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.gms.tasks.Task
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -375,19 +378,36 @@ internal object NemesisAuthManager {
                 onAuthCancelled()
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: NoCredentialException) {
+                Log.e("Auth", "Google Sign-In: no credential available", e)
+                onAuthError("Aucun compte Google disponible sur cet appareil.")
+            } catch (e: GetCredentialProviderException) {
+                Log.e("Auth", "Google Sign-In provider failed", e)
+                onAuthError(googleSignInErrorMessage(e))
+            } catch (e: GetCredentialUnknownException) {
+                Log.e("Auth", "Google Sign-In unknown failure", e)
+                onAuthError(googleSignInErrorMessage(e))
             } catch (e: Exception) {
                 Log.e("Auth", "Google Sign-In failed", e)
-                val raw = e.localizedMessage.orEmpty()
-                val msg = when {
-                    raw.contains("10") || raw.contains("DEVELOPER_ERROR", ignoreCase = true) ->
-                        "Configuration OAuth incomplète : ajoutez les empreintes SHA-1/SHA-256 de com.nemesis.apk dans Firebase (nemesis-e0be2)."
-                    raw.contains("NoCredential", ignoreCase = true) ->
-                        "Aucun compte Google disponible sur cet appareil."
-                    raw.isNotBlank() -> raw
-                    else -> "Échec de la connexion Google. Vérifiez votre connexion internet."
-                }
-                onAuthError(msg)
+                onAuthError(googleSignInErrorMessage(e))
             }
+        }
+    }
+
+    private fun googleSignInErrorMessage(e: Throwable): String {
+        val details = generateSequence<Throwable>(e) { it.cause }
+            .joinToString(" ") { "${it.javaClass.name}: ${it.message.orEmpty()}" }
+        val developerError = details.contains("DEVELOPER_ERROR", ignoreCase = true) ||
+            details.contains("ApiException: 10", ignoreCase = true) ||
+            details.contains("statusCode=10", ignoreCase = true) ||
+            details.contains("statusCode: 10", ignoreCase = true)
+        return when {
+            developerError ->
+                "Configuration OAuth incomplète : ajoutez les empreintes SHA-1/SHA-256 de la clé de signature de com.nemesis.apk dans Firebase (nemesis-e0be2)."
+            details.contains("NoCredential", ignoreCase = true) ->
+                "Aucun compte Google disponible sur cet appareil."
+            else -> e.localizedMessage?.takeIf { it.isNotBlank() }
+                ?: "Échec de la connexion Google. Vérifiez votre connexion internet."
         }
     }
 
