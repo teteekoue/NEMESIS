@@ -42,6 +42,7 @@ if [ -e "$KEYSTORE" ]; then
 fi
 command -v gh >/dev/null 2>&1 || { echo "ERREUR : GitHub CLI (gh) introuvable. Installe-le puis relance."; exit 1; }
 command -v openssl >/dev/null 2>&1 || { echo "ERREUR : openssl introuvable."; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "ERREUR : python3 introuvable (requis pour le bundle)."; exit 1; }
 gh auth status >/dev/null 2>&1 || { echo "ERREUR : gh non authentifié. Lance : gh auth login"; exit 1; }
 
 REPO="${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
@@ -57,32 +58,43 @@ chmod 600 "$PASS_FILE"
 # --- Génération du keystore (keytool si présent, sinon PKCS12 via openssl) --
 if command -v keytool >/dev/null 2>&1; then
   echo "Génération avec keytool…"
+  STORE_TYPE="JKS"
   keytool -genkeypair -keystore "$KEYSTORE" -alias "$ALIAS" \
     -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=NEMESIS,O=NEMESIS,C=TG" \
     -storepass "$(cat "$PASS_FILE")" -keypass "$(cat "$PASS_FILE")" >/dev/null 2>&1
 else
   echo "Génération avec openssl (PKCS12)…"
+  STORE_TYPE="PKCS12"
   openssl req -x509 -newkey rsa:2048 \
     -keyout "$TMPD/key.pem" -out "$TMPD/cert.pem" \
     -days 10000 -nodes -subj "/CN=NEMESIS/O=NEMESIS/C=TG" \
     -passout "file:$PASS_FILE" >/dev/null 2>&1
   openssl pkcs12 -export -inkey "$TMPD/key.pem" -in "$TMPD/cert.pem" \
     -name "$ALIAS" -out "$KEYSTORE" \
-    -passin "file:$PASS_FILE" -passout "file:$PASS_FILE" >/dev/null 2>&1
+    -passout "file:$PASS_FILE" >/dev/null 2>&1
   rm -f "$TMPD/key.pem" "$TMPD/cert.pem"
 fi
 chmod 600 "$KEYSTORE"
 echo "Keystore créé : $KEYSTORE"
 echo
 
-# --- Enregistrement dans les secrets GitHub Actions (valeurs par stdin) ----
-echo "Enregistrement des secrets sur $REPO…"
-gh secret set NEMESIS_KEYSTORE_BASE64 --repo "$REPO" < <(base64 -w0 "$KEYSTORE")
-gh secret set NEMESIS_KEYSTORE_PASSWORD --repo "$REPO" < "$PASS_FILE"
-gh secret set NEMESIS_KEY_PASSWORD --repo "$REPO" < "$PASS_FILE"
-gh secret set NEMESIS_KEY_ALIAS --repo "$REPO" --body "$ALIAS"
-echo "Secrets enregistrés."
+# --- Enregistrement dans l'unique secret GitHub Actions (bundle) ----------
+echo "Enregistrement du secret unique sur $REPO…"
+python3 - "$KEYSTORE" "$PASS_FILE" "$ALIAS" "$STORE_TYPE" "$TMPD/bundle.txt" <<'PY'
+import base64, json, sys
+password = open(sys.argv[2]).read().strip()
+bundle = {
+    "keystore_b64": base64.b64encode(open(sys.argv[1], "rb").read()).decode(),
+    "store_password": password,
+    "key_password": password,
+    "alias": sys.argv[3],
+    "store_type": sys.argv[4],
+}
+open(sys.argv[5], "w").write(base64.b64encode(json.dumps(bundle).encode()).decode())
+PY
+gh secret set NEMESIS_SIGNING_BUNDLE_B64 --repo "$REPO" < "$TMPD/bundle.txt"
+echo "Secret unique NEMESIS_SIGNING_BUNDLE_B64 enregistré."
 echo
 
 # --- Vérification (noms seulement, jamais les valeurs) -----------------------

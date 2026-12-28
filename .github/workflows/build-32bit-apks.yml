@@ -102,18 +102,39 @@ jobs:
           NEMESIS_KEYSTORE_PASSWORD: ${{ secrets.NEMESIS_KEYSTORE_PASSWORD }}
           NEMESIS_KEY_PASSWORD: ${{ secrets.NEMESIS_KEY_PASSWORD }}
           NEMESIS_KEY_ALIAS: ${{ secrets.NEMESIS_KEY_ALIAS }}
+          NEMESIS_SIGNING_BUNDLE_B64: ${{ secrets.NEMESIS_SIGNING_BUNDLE_B64 }}
         run: |
           set -euo pipefail
           KS="$RUNNER_TEMP/nemesis-signing.jks"
-          if [ -n "${NEMESIS_KEYSTORE_BASE64:-}" ]; then
-            echo "Using signing keystore from repository secrets."
+          if [ -n "${NEMESIS_SIGNING_BUNDLE_B64:-}" ]; then
+            echo "Using signing bundle from repository secret NEMESIS_SIGNING_BUNDLE_B64."
+            printf '%s' "$NEMESIS_SIGNING_BUNDLE_B64" | base64 --decode > "$RUNNER_TEMP/signing-bundle.json"
+            KS_BUNDLE="$RUNNER_TEMP/nemesis-signing.p12"
+            python3 - "$RUNNER_TEMP/signing-bundle.json" "$KS_BUNDLE" >> "$GITHUB_ENV" <<'PYEOF'
+          import base64, json, sys
+          data = json.load(open(sys.argv[1]))
+          open(sys.argv[2], "wb").write(base64.b64decode(data["keystore_b64"]))
+          def emit(name, value):
+              print("::add-mask::" + value)
+              print(name + "<<NEMESIS_EOF")
+              print(value)
+              print("NEMESIS_EOF")
+          emit("STORE_PASSWORD", data["store_password"])
+          emit("KEY_PASSWORD", data.get("key_password") or data["store_password"])
+          emit("KEY_ALIAS", data.get("alias") or "upload")
+          emit("KEYSTORE_TYPE", data.get("store_type") or "PKCS12")
+          PYEOF
+            echo "KEYSTORE_PATH=$KS_BUNDLE" >> "$GITHUB_ENV"
+          elif [ -n "${NEMESIS_KEYSTORE_BASE64:-}" ]; then
+            echo "Using signing keystore from repository secrets (legacy 4-secret form)."
             printf '%s' "$NEMESIS_KEYSTORE_BASE64" | base64 --decode > "$KS"
             echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$NEMESIS_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=${NEMESIS_KEY_PASSWORD:-$NEMESIS_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
             echo "KEY_ALIAS=${NEMESIS_KEY_ALIAS:-upload}" >> "$GITHUB_ENV"
+            echo "KEYSTORE_TYPE=JKS" >> "$GITHUB_ENV"
           else
-            echo "::warning::No NEMESIS_KEYSTORE_* secrets: generating an EPHEMERAL CI keystore. This build cannot be installed over a build signed with another key (including the official beta.17.1)."
+            echo "::warning::No signing secret: generating an EPHEMERAL CI keystore. This build cannot be installed over a build signed with another key (including the official beta.17.1)."
             keytool -genkeypair -keystore "$KS" -alias upload -keyalg RSA -keysize 2048 \
               -validity 10000 -storepass nemesis-ci-ephemeral-only -keypass nemesis-ci-ephemeral-only \
               -dname "CN=NEMESIS CI 32-bit (ephemeral),O=NEMESIS,C=FR"

@@ -22,3 +22,6 @@ debug.keystore
 *.jks
 *.keystore
 *.p12
+
+# Local signing backup (generated key — NEVER commit)
+nemesis-signing-backup/

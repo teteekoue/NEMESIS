@@ -29,8 +29,8 @@ android {
     ndk {
       abiFilters += nemesisAbiFilters
     }
-    versionCode = 27
-    versionName = "0.1.0-beta.22"
+    versionCode = 28
+    versionName = "0.1.0-beta.23"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -47,6 +47,8 @@ android {
       // Default stays "upload" (existing keystores); CI may override with KEY_ALIAS.
       keyAlias = System.getenv("KEY_ALIAS") ?: "upload"
       keyPassword = System.getenv("KEY_PASSWORD")
+      // CI bundle (openssl) is PKCS12; keytool keystores stay JKS (default).
+      System.getenv("KEYSTORE_TYPE")?.let { storeType = it }
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")

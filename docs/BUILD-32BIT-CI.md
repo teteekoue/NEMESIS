@@ -77,10 +77,14 @@ Debian doit être confirmée sur le téléphone ARM32 concerné :
 
 ## Signature des APK CI
 
-Le workflow signe avec les secrets du dépôt si présents :
-`NEMESIS_KEYSTORE_BASE64` (keystore `.jks` encodé en base64),
-`NEMESIS_KEYSTORE_PASSWORD`, `NEMESIS_KEY_PASSWORD`, `NEMESIS_KEY_ALIAS`
-( défaut `upload`, l'alias attendu par `app/build.gradle.kts`).
+Le workflow signe avec **un seul secret** du dépôt s'il est présent :
+`NEMESIS_SIGNING_BUNDLE_B64` — base64 d'un JSON contenant
+`keystore_b64`, `store_password`, `key_password`, `alias` et
+`store_type` (PKCS12 pour les clés openssl, JKS pour keytool). C'est la
+forme créée par `scripts/ci/create-signing-key.sh`. L'ancienne forme à
+4 secrets (`NEMESIS_KEYSTORE_BASE64`, `NEMESIS_KEYSTORE_PASSWORD`,
+`NEMESIS_KEY_PASSWORD`, `NEMESIS_KEY_ALIAS`, défaut `upload`) reste
+acceptée en repli mais n'est plus nécessaire.
 
 Sans ces secrets, il génère une clé CI **éphémère** pour le run : les APK
 s'installent sur un appareil vierge et les deux APK d'un même run
