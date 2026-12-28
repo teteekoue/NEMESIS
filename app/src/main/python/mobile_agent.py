@@ -178,6 +178,13 @@ def configure(files_dir, port=8090, token='', shared_dir='', native_lib_dir='', 
     _ROOT.mkdir(parents=True, exist_ok=True)
     # shared_dir remains a positional compatibility argument; it is never opened.
     _VOLUME = linux_volume.initialize(_ROOT)
+    if _DB_PATH is not None:
+        try:
+            Path(_DB_PATH).resolve().relative_to(_ROOT)
+        except ValueError:
+            # Stale DB path from a previous storage root (e.g. reconfigure in
+            # the same process): fall back to this root's default database.
+            _DB_PATH = None
     if _DB_PATH is None:
         _DB_PATH = _ROOT / 'nemesis.sqlite3'
     _ensure_schema()
