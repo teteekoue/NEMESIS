@@ -12,7 +12,6 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
-import androidx.credentials.exceptions.GetCredentialProviderException
 import androidx.credentials.exceptions.GetCredentialUnknownException
 import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.gms.tasks.Task
@@ -381,9 +380,6 @@ internal object NemesisAuthManager {
             } catch (e: NoCredentialException) {
                 Log.e("Auth", "Google Sign-In: no credential available", e)
                 onAuthError("Aucun compte Google disponible sur cet appareil.")
-            } catch (e: GetCredentialProviderException) {
-                Log.e("Auth", "Google Sign-In provider failed", e)
-                onAuthError(googleSignInErrorMessage(e))
             } catch (e: GetCredentialUnknownException) {
                 Log.e("Auth", "Google Sign-In unknown failure", e)
                 onAuthError(googleSignInErrorMessage(e))
