@@ -37,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app" / "src" / "ma
 import proot_runtime as rt  # noqa: E402
 
 USER_AGENT = {"User-Agent": "NEMESIS-Android/PRoot-CI", "Accept-Encoding": "identity"}
-ELF_MACHINE = {"x86": 3, "armeabi-v7a": 40}
+ELF_MACHINE = {"x86": 3, "armeabi-v7a": 40, "arm64-v8a": 183}
 
 
 def download(url, dest, timeout=180, attempts=3):
@@ -75,8 +75,8 @@ def download_bytes(url, timeout=120, attempts=3):
 
 
 def elf_machine(data):
-    if len(data) < 20 or data[:4] != b"\x7fELF" or data[5] != 1:
-        return None  # not a 32-bit little-endian ELF
+    if len(data) < 20 or data[:4] != b"\x7fELF" or data[5] not in (1, 2):
+        return None  # not a little-endian ELF (1=32-bit, 2=64-bit)
     return int.from_bytes(data[18:20], "little")
 
 
@@ -139,7 +139,7 @@ def check_rootfs(distro, abi, workdir):
     if machine != expected_machine:
         raise RuntimeError("ELF machine of %s is %s, expected %s for ABI %s"
                            % (name, machine, expected_machine, abi))
-    print("  ELF shell OK: %s machine=%d (32-bit %s)" % (name, machine, abi), flush=True)
+    print("  ELF shell OK: %s machine=%d (%s)" % (name, machine, abi), flush=True)
     archive.unlink(missing_ok=True)
     return {"distro": distro, "abi": abi, "arch": arch, "url": url,
             "sha256": actual_sha, "elf": name, "elf_machine": machine}
@@ -180,15 +180,15 @@ def main():
     results = {"rootfs": [], "repositories": []}
     failures = []
 
-    for distro, abi in (("alpine", "x86"), ("alpine", "armeabi-v7a"),
-                        ("debian", "x86"), ("debian", "armeabi-v7a")):
+    for distro, abi in (("alpine", "x86"), ("alpine", "armeabi-v7a"), ("alpine", "arm64-v8a"),
+                        ("debian", "x86"), ("debian", "armeabi-v7a"), ("debian", "arm64-v8a")):
         try:
             results["rootfs"].append(check_rootfs(distro, abi, workdir))
         except Exception as exc:  # noqa: BLE001
             failures.append("%s/%s: %s" % (distro, abi, exc))
             print("FAIL %s/%s: %s" % (distro, abi, exc), flush=True)
 
-    for arch, abi in (("x86", "x86"), ("armhf", "armeabi-v7a")):
+    for arch, abi in (("x86", "x86"), ("armhf", "armeabi-v7a"), ("aarch64", "arm64-v8a")):
         try:
             available = alpine_packages(arch)
             missing = [p for p in rt.PACKAGES["alpine"] if p not in available]
@@ -201,7 +201,7 @@ def main():
             failures.append("alpine/%s index: %s" % (abi, exc))
             print("FAIL alpine/%s index: %s" % (abi, exc), flush=True)
 
-    for binary_arch, abi in (("i386", "x86"), ("armhf", "armeabi-v7a")):
+    for binary_arch, abi in (("i386", "x86"), ("armhf", "armeabi-v7a"), ("arm64", "arm64-v8a")):
         try:
             available = debian_packages(binary_arch)
             missing = [p for p in rt.PACKAGES["debian"] if p not in available]
@@ -224,7 +224,7 @@ def main():
         for failure in failures:
             print(" -", failure)
         return 1
-    print("\nROOTFS VERIFICATION OK: Alpine + Debian downloadable and complete for x86 and armeabi-v7a")
+    print("\nROOTFS VERIFICATION OK: Alpine + Debian downloadable and complete for x86, armeabi-v7a and arm64-v8a")
     return 0
 
 

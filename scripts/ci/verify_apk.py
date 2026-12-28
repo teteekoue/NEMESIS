@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that a built APK is a pure 32-bit APK for exactly one ABI.
+"""Verify that a built APK is a pure single-ABI APK (armeabi-v7a, x86 or arm64-v8a).
 
 Checks (stdlib only, plus ``aapt2``/``apksigner`` from the Android SDK when
 available):
@@ -28,7 +28,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-ELF_EXPECTED = {"armeabi-v7a": (1, 40), "x86": (1, 3)}
+ELF_EXPECTED = {"armeabi-v7a": (1, 40), "x86": (1, 3), "arm64-v8a": (2, 183)}
 REQUIRED_LIBS = ("libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so")
 
 
@@ -125,8 +125,10 @@ def main():
                    for other in ELF_EXPECTED if other != args.abi):
                 failures.append("native-code leaks another 32-bit ABI: %s" % native_lines[0])
             for token in ("'arm64-v8a'", "'x86_64'"):
+                if token == "'%s'" % args.abi:
+                    continue
                 if token in summary["native_code"]:
-                    failures.append("native-code leaks 64-bit ABI %s" % token)
+                    failures.append("native-code leaks other 64-bit ABI %s" % token)
 
     apksigner = find_tool("apksigner")
     if apksigner:
@@ -151,7 +153,7 @@ def main():
         for failure in failures:
             print(" -", failure, file=sys.stderr)
         return 1
-    print("APK VERIFICATION OK: %s is a pure 32-bit %s APK" % (apk.name, args.abi))
+    print("APK VERIFICATION OK: %s is a pure %s APK" % (apk.name, args.abi))
     return 0
 
 
