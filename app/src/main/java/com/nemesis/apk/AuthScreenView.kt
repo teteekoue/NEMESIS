@@ -30,8 +30,7 @@ internal object AuthScreenView {
         errorMessage: String?,
         onGoogleClick: () -> Unit,
         onToggleTheme: () -> Unit,
-        // TEMP_LOCAL_TEST_AUTH: remove this callback and button before final release
-        onLocalTestClick: (() -> Unit)? = null
+        onLocalModeClick: () -> Unit
     ): View {
         val dp: (Int) -> Int = { v -> StudioDesign.dp(context, v) }
         val isWide = context.resources.configuration.screenWidthDp >= 720
@@ -97,26 +96,26 @@ internal object AuthScreenView {
             val maxW = if (isWide) dp(440) else LinearLayout.LayoutParams.MATCH_PARENT
             layoutParams = LinearLayout.LayoutParams(maxW, 0, 1f).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(24)
+                topMargin = dp(20)
             }
         }
 
         // Top flexible spacer for balanced editorial centering
-        centerWrap.addView(View(context), LinearLayout.LayoutParams(1, 0, 0.45f))
+        centerWrap.addView(View(context), LinearLayout.LayoutParams(1, 0, 0.4f))
 
-        // Hero mark + Claude-like editorial headline
+        // Hero mark + editorial headline
         val hero = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
         hero.addView(
             NemesisEagleMark(context, working = isLoading, ambientIdle = true),
-            LinearLayout.LayoutParams(dp(72), dp(72))
+            LinearLayout.LayoutParams(dp(68), dp(68))
         )
-        hero.addView(View(context), LinearLayout.LayoutParams(1, dp(18)))
+        hero.addView(View(context), LinearLayout.LayoutParams(1, dp(16)))
         hero.addView(TextView(context).apply {
-            text = "Votre assistant\nde réflexion local"
-            textSize = if (isWide) 38f else 33f
+            text = "Votre espace\nde travail intelligent"
+            textSize = if (isWide) 36f else 31f
             setTextColor(StudioDesign.ink)
             typeface = StudioDesign.display
             gravity = Gravity.CENTER
@@ -124,10 +123,10 @@ internal object AuthScreenView {
             includeFontPadding = false
             setLineSpacing(dp(4).toFloat(), 1f)
         })
-        hero.addView(View(context), LinearLayout.LayoutParams(1, dp(12)))
+        hero.addView(View(context), LinearLayout.LayoutParams(1, dp(10)))
         hero.addView(TextView(context).apply {
-            text = "Connectez-vous pour retrouver vos discussions, votre mémoire et vos projets sur tous vos appareils."
-            textSize = 14.5f
+            text = "Choisissez comment conserver vos discussions, projets et cahiers d’étude. Chaque espace reste strictement séparé."
+            textSize = 14f
             setTextColor(StudioDesign.muted)
             typeface = StudioDesign.body
             gravity = Gravity.CENTER
@@ -135,12 +134,12 @@ internal object AuthScreenView {
             setPadding(dp(8), 0, dp(8), 0)
         })
         centerWrap.addView(hero, LinearLayout.LayoutParams(-1, -2))
-        centerWrap.addView(View(context), LinearLayout.LayoutParams(1, dp(28)))
+        centerWrap.addView(View(context), LinearLayout.LayoutParams(1, dp(24)))
 
-        // Elevated minimalist Claude-style auth card
+        // Elevated card with two clear, first-class choices
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(24), dp(22), dp(22))
+            setPadding(dp(20), dp(22), dp(20), dp(20))
             background = StudioDesign.rounded(context, StudioDesign.surface, 22, StudioDesign.edge, 1f)
             elevation = if (StudioDesign.isDark) 0f else dp(2).toFloat()
         }
@@ -168,17 +167,17 @@ internal object AuthScreenView {
             card.addView(errBanner, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
         }
 
-        // Primary CTA: Continue with Google (Jetpack Credential Manager)
+        // Option 1: Google Sign-In (cloud sync isolated by UID)
         val googleBtn = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            minimumHeight = dp(52)
-            setPadding(dp(18), dp(12), dp(18), dp(12))
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(64)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             background = StudioDesign.ripple(
                 context,
-                if (StudioDesign.isDark) 0xFF1F3248.toInt() else StudioDesign.surface,
+                if (StudioDesign.isDark) 0xFF1F3248.toInt() else StudioDesign.tint,
                 14,
-                StudioDesign.edgeStrong
+                StudioDesign.clay
             )
             isClickable = !isLoading
             isFocusable = !isLoading
@@ -188,78 +187,104 @@ internal object AuthScreenView {
             tag = "google_sign_in_button"
             setOnClickListener { if (!isLoading) onGoogleClick() }
         }
-        if (isLoading) {
-            googleBtn.addView(ProgressBar(context).apply {
-                isIndeterminate = true
-            }, LinearLayout.LayoutParams(dp(22), dp(22)))
-            googleBtn.addView(View(context), LinearLayout.LayoutParams(dp(12), 1))
-            googleBtn.addView(TextView(context).apply {
-                text = "Connexion en cours…"
-                textSize = 15f
-                setTextColor(StudioDesign.ink)
-                typeface = StudioDesign.medium
-                includeFontPadding = false
-            })
-        } else {
-            googleBtn.addView(GoogleGLogo(context), LinearLayout.LayoutParams(dp(20), dp(20)))
-            googleBtn.addView(View(context), LinearLayout.LayoutParams(dp(12), 1))
-            googleBtn.addView(TextView(context).apply {
-                text = "Continuer avec Google"
-                textSize = 15f
-                setTextColor(StudioDesign.ink)
-                typeface = StudioDesign.medium
-                includeFontPadding = false
-            })
+        val gIconBox = FrameLayout(context).apply {
+            background = StudioDesign.rounded(context, if (StudioDesign.isDark) StudioDesign.surface else 0xFFFFFFFF.toInt(), 11, StudioDesign.edge)
+            if (isLoading) {
+                addView(ProgressBar(context).apply { isIndeterminate = true }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            } else {
+                addView(GoogleGLogo(context), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            }
         }
-        card.addView(googleBtn, LinearLayout.LayoutParams(-1, dp(52)))
+        googleBtn.addView(gIconBox, LinearLayout.LayoutParams(dp(38), dp(38)))
+        googleBtn.addView(View(context), LinearLayout.LayoutParams(dp(12), 1))
+        val gCopy = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        gCopy.addView(TextView(context).apply {
+            text = if (isLoading) "Connexion en cours…" else "Continuer avec Google"
+            textSize = 14.5f
+            setTextColor(StudioDesign.ink)
+            typeface = StudioDesign.medium
+            includeFontPadding = false
+        })
+        gCopy.addView(TextView(context).apply {
+            text = "Synchronisation cloud privée sur votre compte"
+            textSize = 11.5f
+            setTextColor(StudioDesign.muted)
+            typeface = StudioDesign.body
+            setPadding(0, dp(2), 0, 0)
+        })
+        googleBtn.addView(gCopy, LinearLayout.LayoutParams(0, -2, 1f))
+        if (!isLoading) {
+            googleBtn.addView(StudioGlyph(context, "right", StudioDesign.clay), LinearLayout.LayoutParams(dp(16), dp(16)))
+        }
+        card.addView(googleBtn, LinearLayout.LayoutParams(-1, -2))
 
-        // Footnote inside card
-        card.addView(View(context), LinearLayout.LayoutParams(1, dp(16)))
+        // Subtle "ou" separator
+        val orRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, dp(14))
+        }
+        orRow.addView(StudioDesign.divider(context), LinearLayout.LayoutParams(0, dp(1), 1f))
+        orRow.addView(TextView(context).apply {
+            text = "ou"
+            textSize = 11.5f
+            setTextColor(StudioDesign.muted)
+            typeface = StudioDesign.body
+            setPadding(dp(12), 0, dp(12), 0)
+        })
+        orRow.addView(StudioDesign.divider(context), LinearLayout.LayoutParams(0, dp(1), 1f))
+        card.addView(orRow)
+
+        // Option 2: Use without account (strictly device-local, zero cloud sync)
+        val localBtn = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(64)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = StudioDesign.ripple(context, StudioDesign.surfaceWarm, 14, StudioDesign.edgeStrong)
+            isClickable = !isLoading
+            isFocusable = !isLoading
+            isEnabled = !isLoading
+            alpha = if (isLoading) 0.65f else 1f
+            contentDescription = "Utiliser sans compte, données locales sur cet appareil"
+            tag = "local_mode_button"
+            setOnClickListener { if (!isLoading) onLocalModeClick() }
+        }
+        val localIconBox = FrameLayout(context).apply {
+            background = StudioDesign.rounded(context, StudioDesign.surface, 11, StudioDesign.edge)
+            addView(StudioGlyph(context, "phone", StudioDesign.inkSoft), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        }
+        localBtn.addView(localIconBox, LinearLayout.LayoutParams(dp(38), dp(38)))
+        localBtn.addView(View(context), LinearLayout.LayoutParams(dp(12), 1))
+        val lCopy = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        lCopy.addView(TextView(context).apply {
+            text = "Utiliser sans compte"
+            textSize = 14.5f
+            setTextColor(StudioDesign.ink)
+            typeface = StudioDesign.medium
+            includeFontPadding = false
+        })
+        lCopy.addView(TextView(context).apply {
+            text = "Données 100 % locales, aucune synchronisation cloud"
+            textSize = 11.5f
+            setTextColor(StudioDesign.muted)
+            typeface = StudioDesign.body
+            setPadding(0, dp(2), 0, 0)
+        })
+        localBtn.addView(lCopy, LinearLayout.LayoutParams(0, -2, 1f))
+        localBtn.addView(StudioGlyph(context, "right", StudioDesign.muted), LinearLayout.LayoutParams(dp(16), dp(16)))
+        card.addView(localBtn, LinearLayout.LayoutParams(-1, -2))
+
+        // Clear isolation note
+        card.addView(View(context), LinearLayout.LayoutParams(1, dp(14)))
         card.addView(TextView(context).apply {
-            text = "Vos discussions, souvenirs, projets, préférences et clés API de vos fournisseurs sont synchronisés en privé sur votre compte Google."
+            text = "Les données locales et celles de chaque compte Google sont totalement isolées et ne sont jamais mélangées."
             textSize = 11.5f
             setTextColor(StudioDesign.muted)
             typeface = StudioDesign.body
             gravity = Gravity.CENTER
             setLineSpacing(dp(2).toFloat(), 1f)
         })
-
-        // TEMP_LOCAL_TEST_AUTH: Temporary local-only test door (no Firebase / no cloud sync). Remove before release.
-        if (onLocalTestClick != null) {
-            card.addView(View(context), LinearLayout.LayoutParams(1, dp(16)))
-            card.addView(StudioDesign.divider(context))
-            card.addView(View(context), LinearLayout.LayoutParams(1, dp(14)))
-            val localBtn = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                minimumHeight = dp(48)
-                setPadding(dp(14), dp(10), dp(14), dp(10))
-                background = StudioDesign.ripple(context, StudioDesign.surfaceWarm, 12, StudioDesign.edge)
-                isClickable = !isLoading
-                isFocusable = !isLoading
-                contentDescription = "Mode test local temporaire sans compte Google"
-                tag = "temp_local_test_button"
-                addView(StudioGlyph(context, "phone", StudioDesign.muted), LinearLayout.LayoutParams(dp(16), dp(16)))
-                addView(View(context), LinearLayout.LayoutParams(dp(8), 1))
-                addView(TextView(context).apply {
-                    text = "Tester en local (compte fictif temporaire)"
-                    textSize = 12.5f
-                    setTextColor(StudioDesign.inkSoft)
-                    typeface = StudioDesign.medium
-                    includeFontPadding = false
-                })
-                setOnClickListener { if (!isLoading) onLocalTestClick() }
-            }
-            card.addView(localBtn, LinearLayout.LayoutParams(-1, -2))
-            card.addView(View(context), LinearLayout.LayoutParams(1, dp(6)))
-            card.addView(TextView(context).apply {
-                text = "Accès provisoire local uniquement — aucune donnée cloud Firestore."
-                textSize = 10.5f
-                setTextColor(StudioDesign.muted)
-                typeface = StudioDesign.body
-                gravity = Gravity.CENTER
-            })
-        }
 
         centerWrap.addView(card, LinearLayout.LayoutParams(-1, -2))
 
@@ -283,9 +308,9 @@ internal object AuthScreenView {
                 includeFontPadding = false
             })
         }
-        trustRow.addView(trustChip("shield", "Isolé par compte"))
-        trustRow.addView(trustChip("refresh", "Multi-appareils"))
-        trustRow.addView(trustChip("key", "Clés restaurées"))
+        trustRow.addView(trustChip("shield", "Espaces isolés"))
+        trustRow.addView(trustChip("refresh", "Sync optionnelle"))
+        trustRow.addView(trustChip("phone", "Mode local"))
         centerWrap.addView(trustRow, LinearLayout.LayoutParams(-1, -2))
 
         // Bottom flexible spacer

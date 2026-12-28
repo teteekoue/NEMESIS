@@ -35,6 +35,8 @@ from action_parser import ActionParser
 from providers.nemapi_v3 import NemapiV3Provider
 
 _ROOT = None
+_DB_PATH = None
+_ACCOUNT_SCOPE = 'local'
 _VOLUME = None
 _PORT = 8090
 _TOKEN = ''
@@ -45,15 +47,13 @@ _MCP_LOCK = threading.RLock()
 _WORKSPACE_LOCK = threading.RLock()
 
 
-def configure(files_dir, port=8090, token='', shared_dir='', native_lib_dir='', android_abi='', dns_servers=''):
-    global _ROOT, _PORT, _TOKEN, _VOLUME
-    if native_lib_dir and android_abi:
-        proot_runtime.configure(files_dir, native_lib_dir, android_abi, dns_servers)
-    _PORT, _TOKEN = int(port), str(token)
-    _ROOT = Path(str(files_dir)).resolve()
-    _ROOT.mkdir(parents=True, exist_ok=True)
-    # shared_dir remains a positional compatibility argument; it is never opened.
-    _VOLUME = linux_volume.initialize(_ROOT)
+def _sanitize_scope_key(scope_key):
+    raw = str(scope_key or '').strip()
+    clean = re.sub(r'[^a-zA-Z0-9_\-]', '_', raw)[:96]
+    return clean or 'local'
+
+
+def _ensure_schema():
     with _db() as db:
         db.executescript('''CREATE TABLE IF NOT EXISTS sessions (
             id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL,
@@ -79,8 +79,6 @@ def configure(files_dir, port=8090, token='', shared_dir='', native_lib_dir='', 
         db.execute('CREATE INDEX IF NOT EXISTS ix_messages_turn ON messages(session_id,role,id)')
         if 'rating' not in msg_columns: db.execute('ALTER TABLE messages ADD COLUMN rating INTEGER NOT NULL DEFAULT 0')
         if 'attachments_json' not in msg_columns: db.execute("ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
-        # Lightweight revision lets the UI notice tool/message changes without
-        # serializing the entire conversation on the Android main thread 3x/s.
         db.executescript("""CREATE INDEX IF NOT EXISTS ix_messages_session_id ON messages(session_id,id);
             CREATE TRIGGER IF NOT EXISTS message_rev_insert AFTER INSERT ON messages BEGIN
             UPDATE sessions SET messages_revision=messages_revision+1 WHERE id=NEW.session_id; END;
@@ -104,10 +102,8 @@ def configure(files_dir, port=8090, token='', shared_dir='', native_lib_dir='', 
             CREATE TABLE IF NOT EXISTS project_memories (
             id TEXT PRIMARY KEY, project_id TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL,
             UNIQUE(project_id,content COLLATE NOCASE));""")
-        session_columns={r['name'] for r in db.execute('PRAGMA table_info(sessions)')}
+        session_columns = {r['name'] for r in db.execute('PRAGMA table_info(sessions)')}
         if 'project_id' not in session_columns: db.execute('ALTER TABLE sessions ADD COLUMN project_id TEXT')
-        # Projects now belong exclusively to NEMESIS Code; migrate linked legacy
-        # Agent discussions in place so they remain available inside their project.
         db.execute("UPDATE projects SET mode='code' WHERE mode!='code'")
         db.execute("UPDATE sessions SET mode='code' WHERE project_id IS NOT NULL")
         db.execute("UPDATE sessions SET mode='work' WHERE mode='chat'")
@@ -118,29 +114,94 @@ def configure(files_dir, port=8090, token='', shared_dir='', native_lib_dir='', 
         db.execute("""CREATE TABLE IF NOT EXISTS feature_announced (
             session_id TEXT NOT NULL, feature TEXT NOT NULL, PRIMARY KEY(session_id,feature))""")
         db.execute('DELETE FROM live_progress')
-        # Remove the old client-generated warning from already stored answers.
         notice = '\n\nAucun outil utilisé pour cette réponse.'
-        db.execute("UPDATE messages SET text=substr(text,1,length(text)-length(?)) WHERE role='assistant' AND substr(text,-length(?))=?", (notice,notice,notice))
+        db.execute("UPDATE messages SET text=substr(text,1,length(text)-length(?)) WHERE role='assistant' AND substr(text,-length(?))=?", (notice, notice, notice))
+    try:
+        import study_engine
+        study_engine.ensure_tables()
+    except Exception:
+        pass
+
+
+def switch_account_scope(scope_key):
+    """Switch the active SQLite database to an isolated folder for this account/local mode."""
+    global _DB_PATH, _ACCOUNT_SCOPE
+    if _ROOT is None:
+        return _data({'ok': False, 'error': 'Stockage non initialisé'})
+    clean = _sanitize_scope_key(scope_key)
+    accounts_dir = _ROOT / 'accounts'
+    accounts_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = accounts_dir / clean
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_db = target_dir / 'nemesis.sqlite3'
+    marker = accounts_dir / '.legacy_migrated'
+    legacy_db = _ROOT / 'nemesis.sqlite3'
+    # One-time migration of pre-isolation DB into the first active scope so user data isn't lost,
+    # while ensuring subsequent accounts start completely empty.
+    if legacy_db.exists() and not marker.exists():
+        try:
+            if not target_db.exists():
+                shutil.copy2(str(legacy_db), str(target_db))
+            for ext in ('-wal', '-shm'):
+                sidecar = Path(str(legacy_db) + ext)
+                if sidecar.exists() and not Path(str(target_db) + ext).exists():
+                    shutil.copy2(str(sidecar), str(target_db) + ext)
+            marker.write_text(clean, encoding='utf-8')
+        except Exception:
+            pass
+    elif not marker.exists():
+        try:
+            marker.write_text('none', encoding='utf-8')
+        except Exception:
+            pass
+    with _MCP_LOCK:
+        for cli in list(_MCP_CLIENTS.values()):
+            try:
+                cli.close()
+            except Exception:
+                pass
+        _MCP_CLIENTS.clear()
+    _ACCOUNT_SCOPE = clean
+    _DB_PATH = target_db
+    _ensure_schema()
     _cleanup_preview_demo()
     _cleanup_ui_demo()
-    migration_warnings=[]
+    return _data({'ok': True, 'scope': clean})
+
+
+def configure(files_dir, port=8090, token='', shared_dir='', native_lib_dir='', android_abi='', dns_servers=''):
+    global _ROOT, _PORT, _TOKEN, _VOLUME, _DB_PATH
+    if native_lib_dir and android_abi:
+        proot_runtime.configure(files_dir, native_lib_dir, android_abi, dns_servers)
+    _PORT, _TOKEN = int(port), str(token)
+    _ROOT = Path(str(files_dir)).resolve()
+    _ROOT.mkdir(parents=True, exist_ok=True)
+    # shared_dir remains a positional compatibility argument; it is never opened.
+    _VOLUME = linux_volume.initialize(_ROOT)
+    if _DB_PATH is None:
+        _DB_PATH = _ROOT / 'nemesis.sqlite3'
+    _ensure_schema()
+    _cleanup_preview_demo()
+    _cleanup_ui_demo()
+    migration_warnings = []
     if _VOLUME:
-        with _db() as db: ids=[r['id'] for r in db.execute("SELECT id FROM sessions WHERE mode IN ('work','code')")]
+        with _db() as db: ids = [r['id'] for r in db.execute("SELECT id FROM sessions WHERE mode IN ('work','code')")]
         for sid in ids:
             try: _session_root(sid)
             except Exception as exc: migration_warnings.append(str(exc))
-    return json.dumps({'ok': True, 'migration_warnings':migration_warnings},ensure_ascii=False)
+    return json.dumps({'ok': True, 'migration_warnings': migration_warnings}, ensure_ascii=False)
 
 
 @contextlib.contextmanager
 def _db():
     if _ROOT is None:
         raise RuntimeError('Stockage non initialisé')
-    db = sqlite3.connect(str(_ROOT / 'nemesis.sqlite3'), timeout=10)
+    db_path = _DB_PATH if _DB_PATH is not None else (_ROOT / 'nemesis.sqlite3')
+    db = sqlite3.connect(str(db_path), timeout=10)
     try:
         db.row_factory = sqlite3.Row
-        with db:yield db
-    finally:db.close()
+        with db: yield db
+    finally: db.close()
 
 
 def _data(value):
@@ -2597,20 +2658,28 @@ def _system_prompt(mode, sid=None, *, native=False, offered=None):
                     "SELECT text FROM messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1",
                     (str(sid),)
                 ).fetchone()
-            _utxt = (_last_u['text'] if _last_u else '').lstrip()
-            _m = re.match(r'^@([A-Za-z0-9_-]{1,32})\b', _utxt)
-            if _m:
-                _tag = _m.group(1).lower()
-                if _tag in ('google', 'google_workspace'):
-                    pieces.append('Connecteur ciblé explicitement par l’utilisateur (@google) : utilise en priorité les outils Google Workspace (google_drive_search, google_drive_read, google_doc_create, google_sheet_create) et ses compétences associées.')
-                elif _tag == 'github':
-                    pieces.append('Connecteur ciblé explicitement par l’utilisateur (@github) : utilise en priorité les outils GitHub (github_list_repos, github_search_code, github_get_file, github_list_issues, github_create_issue, github_list_prs, github_get_pr).')
-                else:
-                    for _srv in json.loads(mcp_servers()):
-                        _slug = re.sub(r'[^a-z0-9_-]+', '_', str(_srv.get('name') or '').lower()).strip('_')
-                        if _tag == _slug or _tag == str(_srv.get('name') or '').lower():
-                            pieces.append(f"Connecteur MCP ciblé explicitement par l’utilisateur (@{_tag}) : appelle mcp_tools(server=\"{_srv.get('name')}\") puis mcp_call pour exploiter ses outils et son contexte.")
-                            break
+            _utxt = (_last_u['text'] if _last_u else '')
+            _tags = []
+            for _m in re.finditer(r'(?:^|\s)@([A-Za-z0-9_-]{1,32})\b', _utxt):
+                _t = _m.group(1).lower()
+                if _t not in _tags:
+                    _tags.append(_t)
+            if _tags:
+                _mcp_list = None
+                for _tag in _tags:
+                    if _tag in ('google', 'google_workspace'):
+                        pieces.append('Connecteur ciblé explicitement par l’utilisateur (@google) : utilise en priorité les outils Google Workspace (google_drive_search, google_drive_read, google_doc_create, google_sheet_create) et ses compétences associées.')
+                    elif _tag == 'github':
+                        pieces.append('Connecteur ciblé explicitement par l’utilisateur (@github) : utilise en priorité les outils GitHub (github_list_repos, github_search_code, github_get_file, github_list_issues, github_create_issue, github_list_prs, github_get_pr).')
+                    else:
+                        if _mcp_list is None:
+                            try: _mcp_list = json.loads(mcp_servers())
+                            except Exception: _mcp_list = []
+                        for _srv in _mcp_list:
+                            _slug = re.sub(r'[^a-z0-9_-]+', '_', str(_srv.get('name') or '').lower()).strip('_')
+                            if _tag == _slug or _tag == str(_srv.get('name') or '').lower():
+                                pieces.append(f"Connecteur MCP ciblé explicitement par l’utilisateur (@{_tag}) : appelle mcp_tools(server=\"{_srv.get('name')}\") puis mcp_call pour exploiter ses outils et son contexte.")
+                                break
         except Exception:
             pass
     prefs=json.loads(get_preferences())
@@ -2758,174 +2827,313 @@ def cancel():
     return _data({'ok':True})
 
 
+def _sanitize_tmp_name(raw):
+    leaf = Path(str(raw or 'fichier').replace('\\', '/')).name
+    clean = re.sub(r'[^A-Za-z0-9._-]+', '_', leaf).strip('._')
+    if not clean:
+        return 'fichier'
+    if len(clean) > 100:
+        stem, dot, ext = clean.rpartition('.')
+        if dot and len(ext) <= 12:
+            clean = stem[:max(1, 99 - len(ext))] + '.' + ext
+        else:
+            clean = clean[:100]
+    return clean
+
+
+def _format_tmp_size(size):
+    try: n = int(size or 0)
+    except Exception: return '0 o'
+    if n < 1024: return f'{n} o'
+    if n < 1024 * 1024: return f'{n / 1024:.1f} Ko'
+    return f'{n / (1024 * 1024):.2f} Mo'
+
+
+def _stage_tmp_attachments(sid, attachments):
+    """Copy user attachments into the session workspace tmp/ directory.
+    Returns (saved_meta, staged_entries, context_note).
+    Files stay untouched in tmp/ only for the duration of the current turn."""
+    if not isinstance(attachments, list):
+        raise ValueError('Pièces jointes invalides')
+    if len(attachments) > 4:
+        raise ValueError('Maximum 4 pièces jointes')
+    if not attachments:
+        return [], [], ''
+    base = (_ROOT / 'attachments').resolve()
+    validated = []
+    total = 0
+    for item in attachments:
+        raw_name = str(item.get('name', 'attachment'))[:120].replace('\\', '_').replace('/', '_')
+        safe_name = _sanitize_tmp_name(raw_name)
+        mime = str(item.get('mime', '') or 'application/octet-stream')
+        if not re.fullmatch(r'[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+', mime):
+            mime = 'application/octet-stream'
+        if mime == 'application/pdf' or safe_name.lower().endswith('.pdf'):
+            mime = 'application/pdf'
+        src = Path(str(item.get('path', ''))).resolve()
+        limit = (50 if mime == 'application/pdf' else 20) * 1024 * 1024
+        if base not in src.parents or not src.is_file() or not 0 < src.stat().st_size <= limit:
+            raise ValueError('Pièce jointe invalide ou trop volumineuse (%d Mo maximum)' % (limit // 1024 // 1024))
+        size = src.stat().st_size
+        total += size
+        if total > 64 * 1024 * 1024:
+            raise ValueError('Pièces jointes limitées à 64 Mo au total')
+        validated.append((raw_name, safe_name, mime, src, size))
+
+    env = _active_environment()
+    saved_meta = []
+    staged = []
+    try:
+        if env == 'ssh':
+            from java import jclass
+            slot = _remote_slot('session', sid)
+            transfer_dir = Path(str(jclass('com.nemesis.apk.SshBridge').INSTANCE.transferDirectory().getAbsolutePath()))
+            transfer_dir.mkdir(parents=True, exist_ok=True)
+            for raw_name, safe_name, mime, src, size in validated:
+                buf = transfer_dir / f'tmp-{uuid.uuid4().hex}-{safe_name}'
+                try:
+                    shutil.copyfile(src, buf)
+                    res = _sftp(slot, 'import', {'path': 'tmp/' + safe_name, 'buffer': str(buf)})
+                finally:
+                    try: buf.unlink(missing_ok=True)
+                    except OSError: pass
+                rel_path = str(res.get('path') or ('tmp/' + str(res.get('name') or safe_name)))
+                guest_path = './' + rel_path.lstrip('./')
+                staged.append({'backend': 'ssh', 'slot': slot, 'rel_path': rel_path, 'guest_path': guest_path, 'name': raw_name, 'mime': mime, 'size': size})
+                saved_meta.append({'name': raw_name, 'mime': mime, 'path': str(src), 'size': size, 'ephemeral_tmp': True, 'tmp_path': guest_path})
+        else:
+            ws_root = _ensure_workspace(sid).resolve()
+            tmp_dir = (ws_root / 'tmp').resolve()
+            if tmp_dir.parent != ws_root or (ws_root / 'tmp').is_symlink():
+                raise ValueError('Dossier tmp invalide')
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            for raw_name, safe_name, mime, src, size in validated:
+                candidate = tmp_dir / safe_name
+                if candidate.exists() or candidate.is_symlink():
+                    stem, dot, ext = safe_name.rpartition('.')
+                    idx = 2
+                    while idx <= 500:
+                        alt = f'{stem}_{idx}.{ext}' if dot and stem else f'{safe_name}_{idx}'
+                        candidate = tmp_dir / alt
+                        if not candidate.exists() and not candidate.is_symlink():
+                            safe_name = alt
+                            break
+                        idx += 1
+                shutil.copyfile(src, candidate)
+                guest_path = '/workspace/tmp/' + safe_name
+                staged.append({'backend': 'local', 'host_path': str(candidate), 'tmp_dir': str(tmp_dir), 'guest_path': guest_path, 'name': raw_name, 'mime': mime, 'size': size})
+                saved_meta.append({'name': raw_name, 'mime': mime, 'path': str(src), 'size': size, 'ephemeral_tmp': True, 'tmp_path': guest_path})
+    except Exception:
+        _cleanup_tmp_attachments(staged)
+        raise
+
+    lines = [
+        '[Fichiers joints temporairement dans tmp/ — lecture via tes outils]',
+    ]
+    for entry in staged:
+        lines.append(f"- {entry['guest_path']} (nom : {entry['name']}, type : {entry['mime']}, taille : {_format_tmp_size(entry['size'])})")
+    lines.append(
+        'Ces fichiers ne sont pas intégrés en brut dans le message : lis-les directement depuis ces chemins '
+        'avec les outils disponibles (read_file, read_lines, analyze_csv, bash, python3, etc.). '
+        'Si tu dois conserver un fichier pour la suite du travail, déplace-le ou copie-le hors de tmp/ vers /workspace/ ; '
+        'les fichiers laissés dans tmp/ seront automatiquement supprimés à la fin de ce tour.'
+    )
+    return saved_meta, staged, '\n'.join(lines)
+
+
+def _cleanup_tmp_attachments(staged):
+    """Remove staged ephemeral files remaining in tmp/ after the turn completes.
+    Files moved or copied outside tmp/ by the agent remain untouched."""
+    if not staged:
+        return
+    local_dirs = set()
+    ssh_slots = set()
+    for entry in staged:
+        try:
+            if entry.get('backend') == 'ssh':
+                slot = entry.get('slot')
+                rel = entry.get('rel_path')
+                if slot and rel and str(rel).startswith('tmp/'):
+                    ssh_slots.add(slot)
+                    try: _sftp(slot, 'delete_file', {'path': rel})
+                    except Exception: pass
+            else:
+                hp = entry.get('host_path')
+                td = entry.get('tmp_dir')
+                if hp and td:
+                    tpath = Path(td).resolve()
+                    fpath = Path(hp)
+                    if not fpath.is_symlink() and fpath.resolve().parent == tpath:
+                        fpath.unlink(missing_ok=True)
+                    local_dirs.add(tpath)
+        except Exception:
+            pass
+    for td in local_dirs:
+        try:
+            if td.is_dir() and not td.is_symlink() and not any(td.iterdir()):
+                td.rmdir()
+        except OSError:
+            pass
+    for slot in ssh_slots:
+        try: _sftp(slot, 'rmdir_if_empty', {'path': 'tmp'})
+        except Exception: pass
+
+
 def _send(sid, text, attachments_json='[]'):
     task_started = time.monotonic()
     text = text.strip()
     attachments = json.loads(attachments_json)
     if not isinstance(attachments, list) or len(attachments) > 4: raise ValueError('Maximum 4 pièces jointes')
-    images, names, saved, total = [], [], [], 0
-    for item in attachments:
-        name = str(item.get('name', 'attachment'))[:120].replace('\\','_').replace('/','_')
-        mime = str(item.get('mime', '') or 'application/octet-stream')
-        if not re.fullmatch(r'[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+',mime): mime='application/octet-stream'
-        if mime=='application/pdf' or name.lower().endswith('.pdf'): mime='application/pdf'
-        file = Path(str(item.get('path', ''))).resolve()
-        base = (_ROOT / 'attachments').resolve()
-        limit=(50 if mime=='application/pdf' else 20)*1024*1024
-        if base not in file.parents or not file.is_file() or not 0 < file.stat().st_size <= limit:
-            raise ValueError('Pièce jointe invalide ou trop volumineuse (%d Mo maximum)' % (limit//1024//1024))
-        total+=file.stat().st_size
-        if total>64*1024*1024: raise ValueError('Pièces jointes limitées à 64 Mo au total')
-        images.append({'type':'file','file':{'filename':name,'mime_type':mime,'local_path':str(file)}})
-        saved.append({'name':name,'mime':mime,'path':str(file),'size':file.stat().st_size})
-        names.append(name)
-    if not text and not names: return {'ok': False, 'error': 'Message vide'}
-    if not text: text = 'Analyse les pièces jointes.'
-
     with _db() as db:
         row = db.execute('SELECT * FROM sessions WHERE id=?', (sid,)).fetchone()
         if not row: return {'ok': False, 'error': 'Discussion introuvable'}
         if row['uncertain']: return {'ok': False, 'error': 'Conversation à vérifier : URL non confirmée après une requête précédente.'}
-    if row['title'] == 'Nouvelle discussion':
-        renamed=json.loads(rename_session(sid,text[:60]))
-        if not renamed.get('ok'): return {'ok':False,'error':renamed.get('error','Renommage impossible')}
-    _message(sid, 'user', text, None, saved)
-    provider = SessionProvider(sid, row['conversation_url'])
-    active_connectors = [] if _public_demo() else _active_connectors(sid, row['mode'])
-    mode = row['mode']
-    offered = _agent_inventory(mode,sid)
-    parser = ActionParser(strict=True, extra_valid_tools=set(agent_capabilities.SPECS))
-    # The system instructions and memory are sent only when creating a new
-    # DeepSeek conversation. Never prepend them to a resumed URL, even after
-    # preferences change; avoid resending history or surprising the user.
-    prefix = _system_prompt(mode, sid, offered=offered) if not provider.url else ''
-    current = text
-    if provider.url and active_connectors:
-        with _db() as db:
-            announced={r['connector'] for r in db.execute('SELECT connector FROM connector_announced WHERE session_id=?',(sid,))}
-            newly=[c for c in active_connectors if c not in announced]
-            for connector in newly:
-                db.execute('INSERT OR IGNORE INTO connector_announced(session_id,connector) VALUES(?,?)',(sid,connector))
-        if newly:
-            current = '[Nouveaux outils disponibles dans cette discussion — instructions de connecteur :\n' + \
-                '\n\n'.join(_connector_instructions(c) for c in newly) + '\n]\n\n' + current
-    elif not provider.url and active_connectors:
-        with _db() as db:
-            for connector in active_connectors:
-                db.execute('INSERT OR IGNORE INTO connector_announced(session_id,connector) VALUES(?,?)',(sid,connector))
-    features=[]
-    if 'android_device' in offered: features.append(('android-computer-use-v1','Nouveaux outils Android: quand une demande concerne le pilotage d’applications, lis `android-computer-use` via skill_read avant tout appel android_device.'))
-    if 'automation_schedule' in offered: features.append(('conversation-automations-v1','Nouveaux outils d’automatisation: automation_now, automation_schedule, automation_list, automation_cancel. Utilise automation_now pour les heures locales et conserve la discussion courante.'))
-    if 'runtime_info' in offered: features.append(('runtime-info-v1','Pour une demande sur le système ou l’environnement, appelle runtime_info() et utilise son retour réel.'))
-    # Only the newly offered delta on a resumed URL; the full system prompt and history stay remote.
-    families=(('public-workbench-v2',('web_search','web_fetch','todo')),
-        ('office-workbench-v1',('read_lines','analyze_csv','create_document','create_spreadsheet')),
-        ('code-workbench-v2',('code_outline','diff_files','run_sql_tests')),
-        ('pdf-workbench-v1',('create_pdf',)),('project-tests-v1',('test_project',)),('python-vectors-v1',('run_python_tests',)))
-    for key,names in families:
-        visible=[]
-        for name in names:
-            if name not in offered:continue
-            visible.append(_tool_brief(offered[name]))
-        if visible:features.append((key,' ; '.join(visible)))
-    if 'bash' in offered:features.append(('workspace-shell-v2','Le shell du workspace accepte des scripts complets. Pour savoir si un programme est installé, exécute command -v avec son nom.'))
-    if mode in ('work','code'):features.append(('results-before-final-v1','Annonce brièvement les étapes utiles, exécute-les dans le même tour, conclus par un résultat vérifié ou un blocage précis, pas par une promesse.'))
-    if features:
-        with _db() as db:
-            announced={r['feature'] for r in db.execute('SELECT feature FROM feature_announced WHERE session_id=?',(sid,))}
-            fresh=[(key,text) for key,text in features if key not in announced]
-            for key,_ in fresh: db.execute('INSERT OR IGNORE INTO feature_announced(session_id,feature) VALUES(?,?)',(sid,key))
-        if fresh and provider.url:
-            current='[Mise à jour de capacités NEMESIS — '+ ' '.join(text for _,text in fresh) + ']\n\n' + current
-    role = 'user'
-    outcome=Outcome(mode,text,offered)
-    tool_requests = 0
-    iteration = 0
-    next_files = images
-    tool_temps = []
-    while True:
-        if _CANCEL.is_set():
-            for f in tool_temps:
-                try: f.unlink()
-                except OSError: pass
-            _message(sid, 'error', 'Tâche arrêtée à la demande de l’utilisateur.')
-            return {'ok':False, 'error':'Tâche arrêtée'}
-        started = time.monotonic()
-        try:
-            result = provider.send_message(current, role=role, system_prefix=prefix, images=next_files or None, cancel_event=_CANCEL)
-        finally:
-            for f in tool_temps:
-                try: f.unlink()
-                except OSError: pass
-            tool_temps = []
-        # The live preview belongs only to the just-finished model request.
-        # Clear it before persisting parsed prose/tool cards so the UI cannot
-        # render that same prose both as Markdown and as a stale raw stream.
-        _set_live(sid, '')
+    saved, staged_tmp, tmp_note = _stage_tmp_attachments(sid, attachments)
+    try:
+        if not text and not staged_tmp: return {'ok': False, 'error': 'Message vide'}
+        if not text: text = 'Analyse les fichiers joints.'
+        if row['title'] == 'Nouvelle discussion':
+            renamed=json.loads(rename_session(sid,text[:60]))
+            if not renamed.get('ok'): return {'ok':False,'error':renamed.get('error','Renommage impossible')}
+        _message(sid, 'user', text, None, saved)
+        provider = SessionProvider(sid, row['conversation_url'])
+        active_connectors = [] if _public_demo() else _active_connectors(sid, row['mode'])
+        mode = row['mode']
+        offered = _agent_inventory(mode,sid)
+        parser = ActionParser(strict=True, extra_valid_tools=set(agent_capabilities.SPECS))
+        # The system instructions and memory are sent only when creating a new
+        # DeepSeek conversation. Never prepend them to a resumed URL, even after
+        # preferences change; avoid resending history or surprising the user.
+        prefix = _system_prompt(mode, sid, offered=offered) if not provider.url else ''
+        current = f'{text}\n\n{tmp_note}' if tmp_note else text
+        if provider.url and active_connectors:
+            with _db() as db:
+                announced={r['connector'] for r in db.execute('SELECT connector FROM connector_announced WHERE session_id=?',(sid,))}
+                newly=[c for c in active_connectors if c not in announced]
+                for connector in newly:
+                    db.execute('INSERT OR IGNORE INTO connector_announced(session_id,connector) VALUES(?,?)',(sid,connector))
+            if newly:
+                current = '[Nouveaux outils disponibles dans cette discussion — instructions de connecteur :\n' + \
+                    '\n\n'.join(_connector_instructions(c) for c in newly) + '\n]\n\n' + current
+        elif not provider.url and active_connectors:
+            with _db() as db:
+                for connector in active_connectors:
+                    db.execute('INSERT OR IGNORE INTO connector_announced(session_id,connector) VALUES(?,?)',(sid,connector))
+        features=[]
+        if 'android_device' in offered: features.append(('android-computer-use-v1','Nouveaux outils Android: quand une demande concerne le pilotage d’applications, lis `android-computer-use` via skill_read avant tout appel android_device.'))
+        if 'automation_schedule' in offered: features.append(('conversation-automations-v1','Nouveaux outils d’automatisation: automation_now, automation_schedule, automation_list, automation_cancel. Utilise automation_now pour les heures locales et conserve la discussion courante.'))
+        if 'runtime_info' in offered: features.append(('runtime-info-v1','Pour une demande sur le système ou l’environnement, appelle runtime_info() et utilise son retour réel.'))
+        # Only the newly offered delta on a resumed URL; the full system prompt and history stay remote.
+        families=(('public-workbench-v2',('web_search','web_fetch','todo')),
+            ('office-workbench-v1',('read_lines','analyze_csv','create_document','create_spreadsheet')),
+            ('code-workbench-v2',('code_outline','diff_files','run_sql_tests')),
+            ('pdf-workbench-v1',('create_pdf',)),('project-tests-v1',('test_project',)),('python-vectors-v1',('run_python_tests',)))
+        for key,names in families:
+            visible=[]
+            for name in names:
+                if name not in offered:continue
+                visible.append(_tool_brief(offered[name]))
+            if visible:features.append((key,' ; '.join(visible)))
+        if 'bash' in offered:features.append(('workspace-shell-v2','Le shell du workspace accepte des scripts complets. Pour savoir si un programme est installé, exécute command -v avec son nom.'))
+        if mode in ('work','code'):features.append(('results-before-final-v1','Annonce brièvement les étapes utiles, exécute-les dans le même tour, conclus par un résultat vérifié ou un blocage précis, pas par une promesse.'))
+        if features:
+            with _db() as db:
+                announced={r['feature'] for r in db.execute('SELECT feature FROM feature_announced WHERE session_id=?',(sid,))}
+                fresh=[(key,text) for key,text in features if key not in announced]
+                for key,_ in fresh: db.execute('INSERT OR IGNORE INTO feature_announced(session_id,feature) VALUES(?,?)',(sid,key))
+            if fresh and provider.url:
+                current='[Mise à jour de capacités NEMESIS — '+ ' '.join(text for _,text in fresh) + ']\n\n' + current
+        role = 'user'
+        outcome=Outcome(mode,text,offered)
+        tool_requests = 0
+        iteration = 0
         next_files = []
-        duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        prefix = ''
-        if not result.get('success'):
-            error = str(result.get('error', 'Erreur NemApi'))
-            partial = getattr(provider, 'partial_text', '')
-            if isinstance(partial, str) and partial.strip():
-                _message(sid, 'assistant', 'Réponse interrompue — contenu partiel, à vérifier :\n\n' + partial, duration_ms,phase='partial')
-            _message(sid, 'error', error)
-            return {'ok': False, 'error': error}
-        raw = result.get('response', '')
-        parsed = parser.parse(raw)
-        if parsed.get('protocol_error'):
-            current, role = parsed['protocol_error'], 'tool_result'
-            iteration += 1
-            continue
-        actions = parsed.get('actions') or ([parsed['action']] if parsed.get('action') else [])
-        if not actions:
-            answer = parsed.get('text') or raw
-            _verify_alternate_output(outcome,sid,answer)
-            decision,notice=outcome.decide(answer)
-            if decision=='blocked':
-                _message(sid,'error',notice);return {'ok':False,'error':notice}
-            if decision=='continue':
-                if outcome.announcement(answer):_message(sid,'assistant',answer,phase='progress')
-                current,role='FEEDBACK: '+notice,'tool_result';continue
-            if mode != 'chat': duration_ms = max(0, int((time.monotonic()-task_started)*1000))
-            _message(sid, 'assistant', answer, duration_ms,phase='final')
-            return {'ok': True, 'text': answer}
-        if parsed.get('text'): _message(sid, 'assistant', parsed['text'], duration_ms if mode == 'chat' else None,phase='progress')
-        results = []
-        for action in actions:
-            tool_requests += 1
-            name = action.get('type', '')
-            parameters = action.get('content') or {}
-            tool_message_id = _tool_start(sid,name,parameters)
-            if name in offered:_before_alternate_writer(outcome,sid,name,parameters)
-            result = _dispatch_agent_tool(mode,sid,name,parameters,offered)
-            _tool_finish(tool_message_id,name,parameters,result);outcome.observe(name,result)
-            if result.get('uncertain'):
-                msg='Action non confirmée. Arrêt sans répéter la commande.';_message(sid,'error',msg);return {'ok':False,'error':msg}
-            if result.get('success') and result.get('attachment_required'):
-                try:
-                    if len(next_files)>=4: raise ValueError('Maximum 4 fichiers par envoi')
-                    mime=result['mime']
-                    limit=(50 if mime=='application/pdf' else 20)*1024*1024
-                    stage=(_ROOT/'attachments'); stage.mkdir(parents=True,exist_ok=True)
-                    temporary=None
+        tool_temps = []
+        while True:
+            if _CANCEL.is_set():
+                for f in tool_temps:
+                    try: f.unlink()
+                    except OSError: pass
+                _message(sid, 'error', 'Tâche arrêtée à la demande de l’utilisateur.')
+                return {'ok':False, 'error':'Tâche arrêtée'}
+            started = time.monotonic()
+            try:
+                result = provider.send_message(current, role=role, system_prefix=prefix, images=next_files or None, cancel_event=_CANCEL)
+            finally:
+                for f in tool_temps:
+                    try: f.unlink()
+                    except OSError: pass
+                tool_temps = []
+            # The live preview belongs only to the just-finished model request.
+            # Clear it before persisting parsed prose/tool cards so the UI cannot
+            # render that same prose both as Markdown and as a stale raw stream.
+            _set_live(sid, '')
+            next_files = []
+            duration_ms = max(0, int((time.monotonic() - started) * 1000))
+            prefix = ''
+            if not result.get('success'):
+                error = str(result.get('error', 'Erreur NemApi'))
+                partial = getattr(provider, 'partial_text', '')
+                if isinstance(partial, str) and partial.strip():
+                    _message(sid, 'assistant', 'Réponse interrompue — contenu partiel, à vérifier :\n\n' + partial, duration_ms,phase='partial')
+                _message(sid, 'error', error)
+                return {'ok': False, 'error': error}
+            raw = result.get('response', '')
+            parsed = parser.parse(raw)
+            if parsed.get('protocol_error'):
+                current, role = parsed['protocol_error'], 'tool_result'
+                iteration += 1
+                continue
+            actions = parsed.get('actions') or ([parsed['action']] if parsed.get('action') else [])
+            if not actions:
+                answer = parsed.get('text') or raw
+                _verify_alternate_output(outcome,sid,answer)
+                decision,notice=outcome.decide(answer)
+                if decision=='blocked':
+                    _message(sid,'error',notice);return {'ok':False,'error':notice}
+                if decision=='continue':
+                    if outcome.announcement(answer):_message(sid,'assistant',answer,phase='progress')
+                    current,role='FEEDBACK: '+notice,'tool_result';continue
+                if mode != 'chat': duration_ms = max(0, int((time.monotonic()-task_started)*1000))
+                _message(sid, 'assistant', answer, duration_ms,phase='final')
+                return {'ok': True, 'text': answer}
+            if parsed.get('text'): _message(sid, 'assistant', parsed['text'], duration_ms if mode == 'chat' else None,phase='progress')
+            results = []
+            for action in actions:
+                tool_requests += 1
+                name = action.get('type', '')
+                parameters = action.get('content') or {}
+                tool_message_id = _tool_start(sid,name,parameters)
+                if name in offered:_before_alternate_writer(outcome,sid,name,parameters)
+                result = _dispatch_agent_tool(mode,sid,name,parameters,offered)
+                _tool_finish(tool_message_id,name,parameters,result);outcome.observe(name,result)
+                if result.get('uncertain'):
+                    msg='Action non confirmée. Arrêt sans répéter la commande.';_message(sid,'error',msg);return {'ok':False,'error':msg}
+                if result.get('success') and result.get('attachment_required'):
                     try:
-                        with _document_source(sid,result['path'],_backend()) as file, file.open('rb') as source, tempfile.NamedTemporaryFile(prefix='tool-',dir=str(stage),delete=False) as out:
-                            if not 0<file.stat().st_size<=limit: raise ValueError('Fichier vide ou trop volumineux')
-                            temporary=Path(out.name); shutil.copyfileobj(source,out,1024*1024)
-                        if temporary.stat().st_size>limit: raise ValueError('Fichier trop volumineux')
-                        next_files.append({'type':'file','file':{'filename':Path(result['path']).name,'mime_type':mime,'local_path':str(temporary)}})
-                        tool_temps.append(temporary)
-                    except Exception:
-                        if temporary: temporary.unlink(missing_ok=True)
-                        raise
-                except Exception as exc:
-                    result={'success':False,'error':'Impossible de joindre le fichier : '+str(exc)}
-                    with _db() as db: db.execute('UPDATE messages SET text=? WHERE id=?', (_data({'name':name,'parameters':parameters,'result':result}),tool_message_id))
-            results.append('FEEDBACK: ' + _data({'tool': name, **result}))
-        current, role = '\n'.join(results), 'tool_result'
-        iteration += 1
+                        if len(next_files)>=4: raise ValueError('Maximum 4 fichiers par envoi')
+                        mime=result['mime']
+                        limit=(50 if mime=='application/pdf' else 20)*1024*1024
+                        stage=(_ROOT/'attachments'); stage.mkdir(parents=True,exist_ok=True)
+                        temporary=None
+                        try:
+                            with _document_source(sid,result['path'],_backend()) as file, file.open('rb') as source, tempfile.NamedTemporaryFile(prefix='tool-',dir=str(stage),delete=False) as out:
+                                if not 0<file.stat().st_size<=limit: raise ValueError('Fichier vide ou trop volumineux')
+                                temporary=Path(out.name); shutil.copyfileobj(source,out,1024*1024)
+                            if temporary.stat().st_size>limit: raise ValueError('Fichier trop volumineux')
+                            next_files.append({'type':'file','file':{'filename':Path(result['path']).name,'mime_type':mime,'local_path':str(temporary)}})
+                            tool_temps.append(temporary)
+                        except Exception:
+                            if temporary: temporary.unlink(missing_ok=True)
+                            raise
+                    except Exception as exc:
+                        result={'success':False,'error':'Impossible de joindre le fichier : '+str(exc)}
+                        with _db() as db: db.execute('UPDATE messages SET text=? WHERE id=?', (_data({'name':name,'parameters':parameters,'result':result}),tool_message_id))
+                results.append('FEEDBACK: ' + _data({'tool': name, **result}))
+            current, role = '\n'.join(results), 'tool_result'
+            iteration += 1
+    finally:
+        _cleanup_tmp_attachments(staged_tmp)
 
 
 # --- Firebase Cloud Sync bridge (no secrets, cookies, or MCP bearer tokens) ---
@@ -3451,8 +3659,36 @@ def notebook_artifact_progress(job_id):
     return _study_engine.get_progress(job_id)
 
 
-def notebook_cancel_generation():
-    return _study_engine.cancel_generation()
+def notebook_cancel_generation(job_id=''):
+    return _study_engine.cancel_generation(job_id)
+
+
+def notebook_list_jobs(nid=''):
+    return _study_engine.list_jobs(_study_store(), nid)
+
+
+def notebook_upsert_job(job_id, nid, kind, options_json='{}', title=''):
+    return _study_engine.upsert_job(_study_store(), job_id, nid, kind, options_json, title)
+
+
+def notebook_cancel_job(job_id):
+    return _study_engine.cancel_job(_study_store(), job_id)
+
+
+def notebook_dismiss_job(job_id):
+    return _study_engine.dismiss_job(_study_store(), job_id)
+
+
+def notebook_update_job_render(job_id, pct, detail, status='rendering'):
+    return _study_engine.update_job_render(_study_store(), job_id, pct, detail, status)
+
+
+def notebook_finish_video_artifact(job_id, artifact_id, duration_sec=0, scene_count=0):
+    return _study_engine.finish_video_artifact(_study_store(), job_id, artifact_id, duration_sec, scene_count)
+
+
+def notebook_mark_job_error(job_id, msg, waiting_network=False):
+    return _study_engine.mark_job_error(_study_store(), job_id, msg, waiting_network)
 
 
 def notebook_get_artifact(aid):
@@ -3461,5 +3697,4 @@ def notebook_get_artifact(aid):
 
 def notebook_delete_artifact(aid):
     return _study_engine.delete_artifact(_study_store(), aid)
-
 

@@ -81,7 +81,36 @@ internal class ConversationSidebar(
             .hideSoftInputFromWindow(windowToken, 0)
     }
 
-    private fun navItem(key: String, title: String, glyph: String, trailingBadge: String? = null): View {
+    private fun navChip(key: String, title: String, glyph: String): View {
+        val active = key == selected
+        val iconColor = if (active) ui.clay else ui.muted
+        val textColor = if (active) ui.clay else ui.muted
+        return col().apply {
+            isFocusable = true
+            isClickable = true
+            isSelected = active
+            contentDescription = title
+            gravity = Gravity.CENTER
+            minimumHeight = dp(52)
+            setPadding(dp(2), dp(6), dp(2), dp(6))
+            background = ui.ripple(context, if (active) ui.tint else Color.TRANSPARENT, 11, if (active) ui.edge else null)
+            addView(StudioGlyph(context, glyph, iconColor), lp(18, 18))
+            addView(gap(3))
+            addView(
+                text(title, 10f, textColor, bold = active).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER
+                }
+            )
+            setOnClickListener {
+                hideIme()
+                go(key)
+            }
+        }
+    }
+
+    private fun footerChip(key: String, title: String, glyph: String, trailingBadge: String? = null): View {
         val active = key == selected
         val iconColor = if (active) ui.clay else ui.muted
         val textColor = if (active) ui.ink else ui.inkSoft
@@ -90,19 +119,20 @@ internal class ConversationSidebar(
             isClickable = true
             isSelected = active
             contentDescription = title
+            gravity = Gravity.CENTER
             minimumHeight = dp(48)
-            setPadding(dp(12), dp(2), dp(12), dp(2))
-            background = ui.ripple(context, if (active) ui.tint else Color.TRANSPARENT, 12)
-            addView(StudioGlyph(context, glyph, iconColor), lp(19, 19))
-            addView(View(context), lp(12, 1))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = ui.ripple(context, if (active) ui.tint else ui.surface, 11, ui.edge)
+            addView(StudioGlyph(context, glyph, iconColor), lp(16, 16))
+            addView(View(context), lp(6, 1))
             addView(
-                text(title, 14.5f, textColor, bold = active).apply {
+                text(title, 11.5f, textColor, bold = active).apply {
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                },
-                lp(0, -2, 1f)
+                }
             )
             if (!trailingBadge.isNullOrBlank()) {
+                addView(View(context), lp(5, 1))
                 addView(ui.badge(context, trailingBadge, if (active) ui.clay else ui.muted, if (active) ui.surface else ui.surfaceWarm, ui.edge))
             }
             setOnClickListener {
@@ -199,55 +229,49 @@ internal class ConversationSidebar(
         isFocusableInTouchMode = true
         isClickable = true
 
-        // 1. Header: Starburst + Serif brand wordmark + Close button.
+        // 1. Compact Header: Logo + Wordmark + New Chat button + optional Close button.
         val header = row().apply {
-            setPadding(dp(16), dp(10), dp(8), dp(6))
-            minimumHeight = dp(56)
+            setPadding(dp(14), dp(8), dp(6), dp(4))
+            minimumHeight = dp(52)
         }
-        header.addView(NemesisEagleMark(context), lp(28, 28))
-        header.addView(View(context), lp(9, 1))
-        header.addView(text("NEMESIS", 21f, ui.ink, serif = true).apply { letterSpacing = -0.02f }, lp(0, -2, 1f))
+        header.addView(NemesisEagleMark(context), lp(26, 26))
+        header.addView(View(context), lp(8, 1))
+        header.addView(text("NEMESIS", 19.5f, ui.ink, serif = true).apply { letterSpacing = -0.02f }, lp(0, -2, 1f))
+        val newBtn = FrameLayout(context).apply {
+            isFocusable = true
+            isClickable = true
+            contentDescription = "Nouvelle discussion"
+            background = ui.ripple(context, ui.tint, 12, ui.edge)
+            addView(StudioGlyph(context, "new", ui.clay), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+            setOnClickListener { hideIme(); go("new") }
+        }
+        header.addView(newBtn, lp(48, 48).apply { if (close != null) marginEnd = dp(4) })
         if (close != null) {
             val closeBtn = FrameLayout(context).apply {
                 isFocusable = true
                 isClickable = true
                 contentDescription = "Fermer le menu"
                 background = ui.ripple(context, Color.TRANSPARENT, 12)
-                addView(StudioGlyph(context, "close", ui.muted), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+                addView(StudioGlyph(context, "close", ui.muted), FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER))
                 setOnClickListener { hideIme(); close() }
             }
             header.addView(closeBtn, lp(48, 48))
         }
         addView(header)
 
-        // 2. Top Controls: Prominent New Chat + Search pill + primary nav rows.
-        val top = col().apply { setPadding(dp(12), dp(2), dp(12), dp(8)) }
-
-        val newChatBtn = row().apply {
-            isFocusable = true
-            isClickable = true
-            minimumHeight = dp(48)
-            contentDescription = "Nouvelle discussion"
-            setPadding(dp(14), 0, dp(14), 0)
-            background = ui.ripple(context, ui.clay, 14)
-            addView(StudioGlyph(context, "new", ui.onClay), lp(18, 18))
-            addView(View(context), lp(10, 1))
-            addView(text("Nouvelle discussion", 14.5f, ui.onClay, bold = true), lp(0, -2, 1f))
-            setOnClickListener { hideIme(); go("new") }
-        }
-        top.addView(newChatBtn)
-        top.addView(gap(8))
+        // 2. Compact Top Controls: Search pill + 1 horizontal 5-item nav strip.
+        val top = col().apply { setPadding(dp(10), dp(2), dp(10), dp(6)) }
 
         val searchBox = row().apply {
-            setPadding(dp(12), 0, dp(6), 0)
+            setPadding(dp(11), 0, dp(4), 0)
             background = ui.rounded(context, ui.surface, 12, ui.edge)
             minimumHeight = dp(48)
         }
-        searchBox.addView(StudioGlyph(context, "search", ui.muted), lp(17, 17))
-        searchBox.addView(View(context), lp(8, 1))
+        searchBox.addView(StudioGlyph(context, "search", ui.muted), lp(16, 16))
+        searchBox.addView(View(context), lp(7, 1))
         search.apply {
             id = R.id.sidebar_search
-            hint = "Rechercher une discussion…"
+            hint = "Rechercher…"
             contentDescription = "Rechercher une discussion"
             textSize = 13.5f
             typeface = ui.body
@@ -256,7 +280,7 @@ internal class ConversationSidebar(
             setTextColor(ui.ink)
             setHintTextColor(ui.muted)
             background = null
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(6), 0, dp(6))
             setText(previous.query)
             setSelection(length())
             setOnEditorActionListener { _, a, _ ->
@@ -270,23 +294,26 @@ internal class ConversationSidebar(
             isFocusable = true
             background = ui.ripple(context, Color.TRANSPARENT, 99)
             visibility = if (previous.query.isNotEmpty()) View.VISIBLE else View.GONE
-            addView(StudioGlyph(context, "close", ui.muted), FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER))
+            addView(StudioGlyph(context, "close", ui.muted), FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
             setOnClickListener { search.setText("") }
         }
         searchBox.addView(clearSearchBtn, lp(40, 48))
         top.addView(searchBox)
-        top.addView(gap(8))
+        top.addView(gap(6))
 
-        val navGroup = col().apply { id = R.id.sidebar_quick }
-        navGroup.addView(navItem("agent", "Agent", "agent"))
-        navGroup.addView(navItem("code", "Code", "code"))
-        navGroup.addView(navItem("study", "Étude", "graduation"))
-        navGroup.addView(navItem("projects", "Projets", "projects"))
-        navGroup.addView(navItem("files", "Artefacts", "layers"))
+        val navGroup = row().apply {
+            id = R.id.sidebar_quick
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        navGroup.addView(navChip("agent", "Agent", "agent"), lp(0, -2, 1f))
+        navGroup.addView(navChip("code", "Code", "code"), lp(0, -2, 1f).apply { marginStart = dp(2) })
+        navGroup.addView(navChip("study", "Étude", "graduation"), lp(0, -2, 1f).apply { marginStart = dp(2) })
+        navGroup.addView(navChip("projects", "Projets", "projects"), lp(0, -2, 1f).apply { marginStart = dp(2) })
+        navGroup.addView(navChip("files", "Fichiers", "layers"), lp(0, -2, 1f).apply { marginStart = dp(2) })
         top.addView(navGroup)
         addView(top)
 
-        addView(ui.divider(context, 14))
+        addView(ui.divider(context, 12))
 
         // 3. Scrollable History Section (takes ALL remaining vertical space).
         val mid = col().apply {
@@ -333,52 +360,59 @@ internal class ConversationSidebar(
 
         addView(ui.divider(context, 14))
 
-        // 4. Footer: Connectors, Automations, and Claude-style profile/settings row.
+        // 4. Compact Footer: Connecteurs + Automatisations side-by-side + profile row.
         val foot = col().apply {
             id = R.id.sidebar_tools
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(10), dp(6), dp(10), dp(8))
         }
-        foot.addView(navItem("connectors", "Connecteurs", "plug", if (connectorCount > 0) connectorCount.toString() else null))
-        foot.addView(navItem("automations", "Automatisations", "clock"))
-        foot.addView(gap(4))
+        val toolRow = row().apply {
+            addView(
+                footerChip("connectors", "Connecteurs", "plug", if (connectorCount > 0) connectorCount.toString() else null),
+                lp(0, -2, 1f).apply { marginEnd = dp(3) }
+            )
+            addView(
+                footerChip("automations", "Tâches auto", "clock"),
+                lp(0, -2, 1f).apply { marginStart = dp(3) }
+            )
+        }
+        foot.addView(toolRow)
+        foot.addView(gap(6))
 
         val profileRow = row().apply {
-            minimumHeight = dp(56)
-            setPadding(dp(8), dp(6), dp(4), dp(6))
-            background = ui.ripple(context, ui.surface, 14, ui.edge)
+            minimumHeight = dp(50)
+            setPadding(dp(8), dp(5), dp(4), dp(5))
+            background = ui.ripple(context, ui.surface, 13, ui.edge)
             isFocusable = true
             isClickable = true
             contentDescription = "Paramètres de NEMESIS"
             setOnClickListener { hideIme(); go("settings") }
         }
         val fbUser = NemesisAuthManager.currentUser()
-        // TEMP_LOCAL_TEST_AUTH: subtle local test badge
-        val isLocalTest = fbUser == null && context.getSharedPreferences("temp_local_test_auth", Context.MODE_PRIVATE).getBoolean("active", false)
-        val displayUser = ui.userName.ifBlank { fbUser?.displayName.orEmpty().ifBlank { if (isLocalTest) "Étudiant Local" else "NEMESIS" } }
-        val displaySub = ui.userRole.ifBlank { fbUser?.email.orEmpty().ifBlank { if (isLocalTest) "Mode test local" else if (ui.userName.isNotBlank()) "Compte cloud actif" else "Assistant IA" } }
+        val isLocalMode = fbUser == null && AccountScope.isLocalMode(context)
+        val displayUser = ui.userName.ifBlank { fbUser?.displayName.orEmpty().ifBlank { if (isLocalMode) "Utilisateur Local" else "NEMESIS" } }
+        val displaySub = if (isLocalMode) "Mode local · sans cloud" else ui.userRole.ifBlank { fbUser?.email.orEmpty().ifBlank { "Compte Google actif" } }
         val avatarInitial = displayUser.trim().firstOrNull()?.uppercaseChar()?.toString() ?: ui.profileInitial()
         profileRow.addView(
             ProfileAvatar.create(
                 context = context,
                 photoUrl = fbUser?.photoUrl?.toString(),
                 fallbackInitial = avatarInitial,
-                sizeDp = 36,
+                sizeDp = 32,
                 radiusDp = 99,
                 description = "Photo de profil de $displayUser"
             ),
-            lp(36, 36)
+            lp(32, 32)
         )
-        profileRow.addView(View(context), lp(10, 1))
+        profileRow.addView(View(context), lp(9, 1))
         val profileTexts = col().apply {
-            addView(text(displayUser, 14f, ui.ink, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-            addView(gap(2))
-            addView(text(displaySub, 11.5f, ui.muted).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+            addView(text(displayUser, 13.5f, ui.ink, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+            addView(text(displaySub, 11f, ui.muted).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
         }
         profileRow.addView(profileTexts, lp(0, -2, 1f))
         val settingsIcon = FrameLayout(context).apply {
-            addView(StudioGlyph(context, "settings", ui.muted), FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER))
+            addView(StudioGlyph(context, "settings", ui.muted), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
         }
-        profileRow.addView(settingsIcon, lp(42, 42))
+        profileRow.addView(settingsIcon, lp(40, 40))
         foot.addView(profileRow)
         addView(foot)
 

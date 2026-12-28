@@ -149,52 +149,117 @@ internal object NotebookStudioViewer {
 
         when (kind) {
             "quiz" -> {
-                val qs = payload.optJSONArray("questions") ?: JSONArray()
+                data class QuizOption(val text: String, val isCorrect: Boolean)
+                data class QuizQuestion(
+                    val question: String,
+                    val options: List<QuizOption>,
+                    val explanation: String,
+                    val difficulty: String,
+                    val sourceRef: String
+                )
+                val rawQs = payload.optJSONArray("questions") ?: JSONArray()
+                fun buildShuffledQuestions(shuffleOrder: Boolean): List<QuizQuestion> {
+                    val rng = java.security.SecureRandom()
+                    val list = mutableListOf<QuizQuestion>()
+                    var prevRight = -1
+                    for (i in 0 until rawQs.length()) {
+                        val q = rawQs.optJSONObject(i) ?: continue
+                        val optsArr = q.optJSONArray("options") ?: JSONArray()
+                        val rawAns = if (q.has("answer_index")) q.optInt("answer_index", 0) else q.optInt("correct_index", 0)
+                        val safeAns = rawAns.coerceIn(0, (optsArr.length() - 1).coerceAtLeast(0))
+                        val opts = (0 until optsArr.length()).map { idxOpt ->
+                            QuizOption(optsArr.optString(idxOpt), idxOpt == safeAns)
+                        }.toMutableList()
+                        if (opts.size > 1) {
+                            // Shuffle option positions uniformly and avoid repeating the same correct slot twice in a row.
+                            repeat(8) {
+                                opts.shuffle(rng)
+                                val newRight = opts.indexOfFirst { it.isCorrect }
+                                if (opts.size <= 2 || newRight != prevRight) return@repeat
+                            }
+                            prevRight = opts.indexOfFirst { it.isCorrect }
+                        }
+                        list.add(
+                            QuizQuestion(
+                                question = q.optString("question"),
+                                options = opts,
+                                explanation = q.optString("explanation"),
+                                difficulty = q.optString("difficulty"),
+                                sourceRef = q.optString("source_ref")
+                            )
+                        )
+                    }
+                    if (shuffleOrder && list.size > 1) list.shuffle(rng)
+                    return list
+                }
+
+                var questions = buildShuffledQuestions(shuffleOrder = false)
                 var idx = 0
                 var score = 0
                 val answers = mutableMapOf<Int, Int>()
                 val scroll = ScrollView(activity).apply { isFillViewport = true }
-                val body = col().apply { setPadding(dp(18), dp(18), dp(18), dp(24)) }
+                val body = col().apply { setPadding(dp(18), dp(18), dp(18), dp(26)) }
                 scroll.addView(body)
                 contentHost.addView(scroll, FrameLayout.LayoutParams(-1, -1))
 
                 fun renderQuestion() {
                     body.removeAllViews()
-                    if (qs.length() == 0) {
+                    if (questions.isEmpty()) {
                         body.addView(txt("Aucune question dans ce quiz.", 14f, ui.muted)); return
                     }
-                    if (idx >= qs.length()) {
-                        val pct = ((score * 100f) / qs.length()).toInt()
+                    if (idx >= questions.size) {
+                        val pct = ((score * 100f) / questions.size).toInt()
+                        val missed = questions.size - score
                         val card = col().apply {
-                            setPadding(dp(22), dp(26), dp(22), dp(26))
+                            setPadding(dp(24), dp(28), dp(24), dp(26))
                             gravity = Gravity.CENTER_HORIZONTAL
-                            background = ui.rounded(activity, ui.surface, 20, ui.edge)
+                            background = ui.rounded(activity, ui.surface, 22, ui.edge)
                         }
-                        card.addView(ui.iconBadge(activity, "quiz", ui.clay, ui.tint, 56, 28, 18))
-                        card.addView(gap(14))
-                        card.addView(txt("$score / ${qs.length()}  ($pct%)", 28f, ui.ink, true))
-                        card.addView(gap(6))
+                        card.addView(ui.iconBadge(activity, "quiz", ui.clay, ui.tint, 60, 30, 18))
+                        card.addView(gap(16))
+                        card.addView(TextView(activity).apply {
+                            text = "$pct%"
+                            textSize = 40f
+                            typeface = ui.display
+                            setTextColor(when {
+                                pct >= 80 -> ui.success
+                                pct >= 55 -> ui.clay
+                                else -> ui.error
+                            })
+                            includeFontPadding = false
+                        })
+                        card.addView(gap(4))
+                        card.addView(txt("$score bonne${if (score > 1) "s" else ""} réponse${if (score > 1) "s" else ""} sur ${questions.size}", 15f, ui.ink, true))
+                        card.addView(gap(10))
+                        card.addView(row().apply {
+                            gravity = Gravity.CENTER
+                            addView(ui.badge(activity, "✓ $score exact${if (score > 1) "s" else ""}", ui.success, ui.successTint))
+                            addView(View(activity), LinearLayout.LayoutParams(dp(8), 1))
+                            addView(ui.badge(activity, "✗ $missed à revoir", ui.error, ui.errorTint))
+                        })
+                        card.addView(gap(12))
                         card.addView(txt(
                             when {
-                                pct >= 80 -> "Excellente maîtrise du cours !"
-                                pct >= 55 -> "Bon niveau, revois les notions manquées."
-                                else -> "Continue à réviser avec les fiches et le chat."
-                            }, 14.5f, ui.muted
+                                pct >= 80 -> "Excellente maîtrise de tes sources !"
+                                pct >= 55 -> "Bon niveau. Revois les notions manquées pour consolider."
+                                else -> "Parcours les fiches et relis les points clés du guide."
+                            }, 13.5f, ui.muted
                         ).apply { gravity = Gravity.CENTER })
-                        card.addView(gap(20))
-                        card.addView(btn("Recommencer le quiz", ui.clay, ui.onClay) {
+                        card.addView(gap(22))
+                        card.addView(btn("Recommencer (ordre mélangé)", ui.clay, ui.onClay) {
+                            questions = buildShuffledQuestions(shuffleOrder = true)
                             idx = 0; score = 0; answers.clear(); renderQuestion()
                         }, LinearLayout.LayoutParams(-1, -2))
                         body.addView(card)
                         return
                     }
-                    val q = qs.getJSONObject(idx)
+                    val q = questions[idx]
                     val prog = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                        max = qs.length(); progress = idx + 1
+                        max = questions.size; progress = idx + 1
                     }
                     body.addView(row().apply {
-                        addView(txt("QUESTION ${idx + 1} / ${qs.length()}", 11.5f, ui.clay, true).apply { letterSpacing = 0.08f }, LinearLayout.LayoutParams(0, -2, 1f))
-                        val diff = q.optString("difficulty").uppercase()
+                        addView(txt("QUESTION ${idx + 1} / ${questions.size}", 11f, ui.clay, true).apply { letterSpacing = 0.08f }, LinearLayout.LayoutParams(0, -2, 1f))
+                        val diff = q.difficulty.uppercase()
                         if (diff.isNotBlank()) addView(ui.badge(activity, diff, ui.muted, ui.surfaceWarm, ui.edge))
                     })
                     body.addView(gap(8))
@@ -202,18 +267,27 @@ internal object NotebookStudioViewer {
                     body.addView(gap(16))
 
                     val qCard = col().apply {
-                        setPadding(dp(18), dp(18), dp(18), dp(18))
-                        background = ui.rounded(activity, ui.surface, 18, ui.edge)
+                        setPadding(dp(20), dp(20), dp(20), dp(18))
+                        background = ui.rounded(activity, ui.surface, 20, ui.edge)
+                        addView(TextView(activity).apply {
+                            text = q.question
+                            textSize = 18.5f
+                            typeface = ui.display
+                            setTextColor(ui.ink)
+                            setLineSpacing(dp(4).toFloat(), 1f)
+                        })
+                        if (q.sourceRef.isNotBlank()) {
+                            addView(gap(12))
+                            addView(ui.badge(activity, "Source · ${q.sourceRef.take(36)}", ui.muted, ui.surfaceWarm, ui.edge))
+                        }
                     }
-                    qCard.addView(txt(q.optString("question"), 17f, ui.ink, true))
                     body.addView(qCard)
                     body.addView(gap(14))
 
-                    val opts = q.optJSONArray("options") ?: JSONArray()
-                    val correct = q.optInt("answer_index", 0)
+                    val correct = q.options.indexOfFirst { it.isCorrect }.coerceAtLeast(0)
                     val chosen = answers[idx]
 
-                    for (o in 0 until opts.length()) {
+                    for ((o, opt) in q.options.withIndex()) {
                         val isPicked = chosen == o
                         val isRight = o == correct
                         val fill = when {
@@ -230,12 +304,12 @@ internal object NotebookStudioViewer {
                         }
                         val letter = ('A' + o).toString()
                         val optRow = row().apply {
-                            setPadding(dp(14), dp(13), dp(14), dp(13)); minimumHeight = dp(54)
-                            background = ui.ripple(activity, fill, 14, edge)
+                            setPadding(dp(14), dp(13), dp(14), dp(13)); minimumHeight = dp(56)
+                            background = ui.ripple(activity, fill, 15, edge)
                             isClickable = chosen == null; isFocusable = chosen == null
-                            addView(ui.monogramBadge(activity, letter, if (chosen != null && isRight) Color.WHITE else ui.ink, if (chosen != null && isRight) ui.success else if (isPicked && !isRight) ui.error else ui.surfaceWarm, 30, 99), LinearLayout.LayoutParams(dp(30), dp(30)))
+                            addView(ui.monogramBadge(activity, letter, if (chosen != null && isRight) Color.WHITE else if (isPicked && !isRight) Color.WHITE else ui.ink, if (chosen != null && isRight) ui.success else if (isPicked && !isRight) ui.error else ui.surfaceWarm, 30, 99), LinearLayout.LayoutParams(dp(30), dp(30)))
                             addView(View(activity), LinearLayout.LayoutParams(dp(12), 1))
-                            addView(txt(opts.optString(o), 14.5f, ui.ink), LinearLayout.LayoutParams(0, -2, 1f))
+                            addView(txt(opt.text, 14.5f, ui.ink), LinearLayout.LayoutParams(0, -2, 1f))
                             setOnClickListener {
                                 if (answers.containsKey(idx)) return@setOnClickListener
                                 answers[idx] = o
@@ -251,83 +325,113 @@ internal object NotebookStudioViewer {
                         body.addView(gap(6))
                         val expBox = col().apply {
                             setPadding(dp(16), dp(14), dp(16), dp(14))
-                            background = ui.rounded(activity, if (chosen == correct) ui.successTint else ui.surfaceWarm, 14, if (chosen == correct) ui.success else ui.edge)
-                            addView(txt(if (chosen == correct) "Exact !" else "Pas tout à fait", 13.5f, if (chosen == correct) ui.success else ui.ink, true))
-                            addView(gap(4))
-                            addView(txt(q.optString("explanation"), 13.5f, ui.inkSoft))
+                            background = ui.rounded(activity, if (chosen == correct) ui.successTint else ui.surfaceWarm, 15, if (chosen == correct) ui.success else ui.edge)
+                            addView(txt(if (chosen == correct) "Exact !" else "Pas tout à fait — la bonne réponse était ${('A' + correct)}", 13.5f, if (chosen == correct) ui.success else ui.ink, true))
+                            if (q.explanation.isNotBlank()) {
+                                addView(gap(5))
+                                addView(txt(q.explanation, 13.5f, ui.inkSoft))
+                            }
                         }
                         body.addView(expBox)
                         body.addView(gap(16))
-                        body.addView(btn(if (idx == qs.length() - 1) "Voir le résultat" else "Question suivante →", ui.clay, ui.onClay) {
+                        body.addView(btn(if (idx == questions.size - 1) "Voir le résultat →" else "Question suivante →", ui.clay, ui.onClay) {
                             idx++; renderQuestion()
+                            scroll.post { scroll.fullScroll(View.FOCUS_UP) }
                         }, LinearLayout.LayoutParams(-1, -2))
+                    } else {
+                        body.addView(gap(8))
+                        body.addView(row().apply {
+                            gravity = Gravity.CENTER
+                            addView(txt("Score actuel : $score / ${answers.size}", 12f, ui.muted))
+                        })
                     }
                 }
                 renderQuestion()
             }
 
             "flashcards" -> {
-                val cards = payload.optJSONArray("cards") ?: JSONArray()
+                val rawCards = payload.optJSONArray("cards") ?: JSONArray()
+                var cardList = (0 until rawCards.length()).mapNotNull { rawCards.optJSONObject(it) }.toMutableList()
                 var idx = 0
                 var flipped = false
-                var mastered = mutableSetOf<Int>()
-                val body = col().apply { setPadding(dp(18), dp(20), dp(18), dp(22)) }
+                val mastered = mutableSetOf<Int>()
+                val body = col().apply { setPadding(dp(18), dp(18), dp(18), dp(22)) }
                 contentHost.addView(body, FrameLayout.LayoutParams(-1, -1))
 
-                fun renderCard() {
+                fun renderCard(animateFlip: Boolean = false) {
                     body.removeAllViews()
-                    if (cards.length() == 0) {
+                    if (cardList.isEmpty()) {
                         body.addView(txt("Aucune fiche disponible.", 14f, ui.muted)); return
                     }
-                    val c = cards.getJSONObject(idx)
+                    val c = cardList[idx]
+                    val prog = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        max = cardList.size; progress = idx + 1
+                    }
                     body.addView(row().apply {
-                        addView(txt("FICHE ${idx + 1} / ${cards.length()}", 11.5f, ui.clay, true).apply { letterSpacing = 0.08f }, LinearLayout.LayoutParams(0, -2, 1f))
+                        addView(txt("FICHE ${idx + 1} / ${cardList.size}", 11f, ui.clay, true).apply { letterSpacing = 0.08f }, LinearLayout.LayoutParams(0, -2, 1f))
                         addView(ui.badge(activity, "✓ ${mastered.size} maîtrisée${if (mastered.size > 1) "s" else ""}", ui.success, ui.successTint))
+                        addView(View(activity), LinearLayout.LayoutParams(dp(6), 1))
+                        addView(iconBtn("refresh", "Mélanger les fiches", ui.muted) {
+                            cardList.shuffle(java.security.SecureRandom())
+                            mastered.clear(); idx = 0; flipped = false; renderCard(false)
+                            Toast.makeText(activity, "Fiches mélangées", Toast.LENGTH_SHORT).show()
+                        }, LinearLayout.LayoutParams(dp(48), dp(48)))
                     })
+                    body.addView(gap(4))
+                    body.addView(prog, LinearLayout.LayoutParams(-1, dp(5)))
                     body.addView(gap(16))
 
                     val cardView = col().apply {
                         gravity = Gravity.CENTER
-                        setPadding(dp(24), dp(34), dp(24), dp(34))
-                        minimumHeight = dp(280)
+                        setPadding(dp(24), dp(34), dp(24), dp(30))
+                        minimumHeight = dp(290)
                         background = ui.ripple(activity, if (flipped) ui.tint else ui.surface, 24, if (flipped) ui.clay else ui.edge)
                         isClickable = true; isFocusable = true
                         contentDescription = "Retourner la fiche"
-                        val tagStr = c.optString("tag").ifBlank { if (flipped) "RÉPONSE" else "QUESTION" }
+                        val tagStr = c.optString("tag").ifBlank { if (flipped) "RÉPONSE" else "NOTION" }
                         addView(ui.badge(activity, tagStr.uppercase(), if (flipped) ui.clay else ui.muted, if (flipped) ui.surface else ui.surfaceWarm, ui.edge))
-                        addView(gap(18))
-                        addView(txt(if (flipped) c.optString("back") else c.optString("front"), if (flipped) 17f else 21f, ui.ink, !flipped).apply {
+                        addView(gap(20))
+                        addView(TextView(activity).apply {
+                            text = if (flipped) c.optString("back") else c.optString("front")
+                            textSize = if (flipped) 17.5f else 22f
+                            typeface = if (flipped) ui.body else ui.display
+                            setTextColor(ui.ink)
                             gravity = Gravity.CENTER
+                            setLineSpacing(dp(4).toFloat(), 1f)
                         })
                         if (!flipped && c.optString("hint").isNotBlank()) {
                             addView(gap(16))
-                            addView(txt("Indice : ${c.optString("hint")}", 12.5f, ui.muted).apply { gravity = Gravity.CENTER })
+                            addView(txt("Indice · ${c.optString("hint")}", 12.5f, ui.muted).apply { gravity = Gravity.CENTER })
                         }
-                        addView(gap(22))
-                        addView(txt(if (flipped) "Appuyer pour voir la question" else "Appuyer pour révéler la réponse", 11.5f, ui.muted))
-                        setOnClickListener { flipped = !flipped; renderCard() }
+                        addView(gap(24))
+                        addView(txt(if (flipped) "Toucher pour revenir au recto" else "Toucher pour révéler la réponse", 11.5f, ui.muted))
+                        setOnClickListener { flipped = !flipped; renderCard(animateFlip = true) }
+                    }
+                    if (animateFlip) {
+                        cardView.scaleX = 0.94f; cardView.scaleY = 0.97f; cardView.alpha = 0.6f
+                        cardView.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(180).start()
                     }
                     body.addView(cardView, LinearLayout.LayoutParams(-1, 0, 1f))
                     body.addView(gap(16))
                     body.addView(row().apply {
                         addView(btn("À revoir", ui.surfaceWarm, ui.ink, ui.edge) {
-                            mastered.remove(idx); flipped = false; idx = (idx + 1) % cards.length(); renderCard()
+                            mastered.remove(idx); flipped = false; idx = (idx + 1) % cardList.size; renderCard(false)
                         }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-                        addView(btn("Je maîtrise ✓", ui.success, Color.WHITE) {
-                            mastered.add(idx); flipped = false; idx = (idx + 1) % cards.length(); renderCard()
+                        addView(btn("Maîtrisée ✓", ui.success, Color.WHITE) {
+                            mastered.add(idx); flipped = false; idx = (idx + 1) % cardList.size; renderCard(false)
                         }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
                     })
                     body.addView(gap(10))
                     body.addView(row().apply {
                         addView(btn("← Préc.", ui.surface, ui.ink, ui.edge) {
-                            flipped = false; idx = if (idx == 0) cards.length() - 1 else idx - 1; renderCard()
+                            flipped = false; idx = if (idx == 0) cardList.size - 1 else idx - 1; renderCard(false)
                         }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
                         addView(btn("Suiv. →", ui.surface, ui.ink, ui.edge) {
-                            flipped = false; idx = (idx + 1) % cards.length(); renderCard()
+                            flipped = false; idx = (idx + 1) % cardList.size; renderCard(false)
                         }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
                     })
                 }
-                renderCard()
+                renderCard(false)
             }
 
             "audio_overview" -> {
@@ -373,6 +477,7 @@ internal object NotebookStudioViewer {
                         transcriptCol.addView(gap(14))
                     }
                     var lastChapter = ""
+                    var activeBubbleView: View? = null
                     for (i in 0 until segments.length()) {
                         val s = segments.getJSONObject(i)
                         val ch = s.optString("chapter")
@@ -405,8 +510,15 @@ internal object NotebookStudioViewer {
                                 renderTranscript()
                             }
                         }
+                        if (active) activeBubbleView = bubble
                         transcriptCol.addView(bubble)
                         transcriptCol.addView(gap(8))
+                    }
+                    activeBubbleView?.let { target ->
+                        scroll.post {
+                            val y = (target.top - dp(40)).coerceAtLeast(0)
+                            scroll.smoothScrollTo(0, y)
+                        }
                     }
                 }
 
@@ -466,9 +578,296 @@ internal object NotebookStudioViewer {
                 renderTranscript()
             }
 
-            "video_explainer", "presentation" -> {
-                val isVideo = kind == "video_explainer"
-                val items = payload.optJSONArray(if (isVideo) "scenes" else "slides") ?: JSONArray()
+            "video_explainer" -> {
+                val aid = artifact.optString("id")
+                val scenes = payload.optJSONArray("scenes") ?: JSONArray()
+                val rootCol = col()
+                contentHost.addView(rootCol, FrameLayout.LayoutParams(-1, -1))
+                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                var tickRunnable: Runnable? = null
+                var renderCancelled = false
+
+                dlg.setOnDismissListener {
+                    renderCancelled = true
+                    tickRunnable?.let { mainHandler.removeCallbacks(it) }
+                    tts?.release()
+                    tts = null
+                }
+
+                fun fmtMs(ms: Long): String {
+                    val totalS = (ms.coerceAtLeast(0L) / 1000L).toInt()
+                    val m = totalS / 60
+                    val s = totalS % 60
+                    return String.format(java.util.Locale.FRANCE, "%d:%02d", m, s)
+                }
+
+                fun mountMp4Player(mp4File: java.io.File) {
+                    rootCol.removeAllViews()
+                    val videoFrame = FrameLayout(activity).apply {
+                        setBackgroundColor(Color.BLACK)
+                    }
+                    val videoView = android.widget.VideoView(activity)
+                    val playOverlay = FrameLayout(activity).apply {
+                        background = ui.rounded(activity, Color.argb(135, 15, 23, 42), 36, null)
+                        contentDescription = "Lire ou mettre en pause la vidéo"
+                        addView(StudioGlyph(activity, "play", Color.WHITE), FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+                    }
+                    videoFrame.addView(videoView, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+                    videoFrame.addView(playOverlay, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER))
+                    // 16:9 cinema player height proportional to screen width
+                    val playerH = (activity.resources.displayMetrics.widthPixels * 9) / 16
+                    rootCol.addView(videoFrame, LinearLayout.LayoutParams(-1, playerH.coerceIn(dp(210), dp(340))))
+
+                    // Controls bar: play/pause, seekbar, time, speed
+                    val ctrlCol = col().apply {
+                        setBackgroundColor(ui.surface)
+                        setPadding(dp(12), dp(8), dp(12), dp(10))
+                    }
+                    val seek = android.widget.SeekBar(activity)
+                    val timeLbl = txt("0:00 / 0:00", 12f, ui.muted, true)
+                    var curSpeed = 1.0f
+                    var mpRef: android.media.MediaPlayer? = null
+                    var userSeeking = false
+
+                    val toggleBtn = iconBtn("pause", "Lecture / Pause", ui.clay) {}
+                    val speedBtn = btn("1x", ui.surfaceWarm, ui.ink, ui.edge) {}.apply {
+                        text = "1x"
+                        minWidth = dp(56)
+                    }
+                    speedBtn.setOnClickListener {
+                        curSpeed = when (curSpeed) {
+                            1.0f -> 1.25f
+                            1.25f -> 1.5f
+                            1.5f -> 2.0f
+                            else -> 1.0f
+                        }
+                        speedBtn.text = if (curSpeed == curSpeed.toInt().toFloat()) "${curSpeed.toInt()}x" else "${curSpeed}x"
+                        try {
+                            mpRef?.let { mp ->
+                                val wasPlaying = videoView.isPlaying
+                                mp.playbackParams = mp.playbackParams.setSpeed(curSpeed)
+                                if (!wasPlaying) videoView.pause()
+                            }
+                        } catch (_: Throwable) {}
+                    }
+
+                    fun syncOverlay(playing: Boolean) {
+                        playOverlay.visibility = if (playing) View.GONE else View.VISIBLE
+                        toggleBtn.removeAllViews()
+                        toggleBtn.addView(StudioGlyph(activity, if (playing) "pause" else "play", ui.clay), FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+                    }
+
+                    fun togglePlay() {
+                        try {
+                            if (videoView.isPlaying) {
+                                videoView.pause(); syncOverlay(false)
+                            } else {
+                                videoView.start(); syncOverlay(true)
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    toggleBtn.setOnClickListener { togglePlay() }
+                    playOverlay.setOnClickListener { togglePlay() }
+                    videoFrame.setOnClickListener { togglePlay() }
+
+                    val ctrlRow = row().apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(toggleBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
+                        addView(seek, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(4); marginEnd = dp(6) })
+                        addView(timeLbl, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+                        addView(speedBtn, LinearLayout.LayoutParams(-2, dp(40)))
+                    }
+                    ctrlCol.addView(ctrlRow)
+                    rootCol.addView(ctrlCol)
+                    rootCol.addView(ui.divider(activity))
+
+                    videoView.setVideoPath(mp4File.absolutePath)
+                    videoView.setOnPreparedListener { mp ->
+                        mpRef = mp
+                        val dur = mp.duration.coerceAtLeast(1)
+                        seek.max = dur
+                        timeLbl.text = "0:00 / ${fmtMs(dur.toLong())}"
+                        videoView.start()
+                        syncOverlay(true)
+                    }
+                    videoView.setOnCompletionListener {
+                        syncOverlay(false)
+                        seek.progress = seek.max
+                    }
+                    videoView.setOnErrorListener { _, _, _ ->
+                        syncOverlay(false)
+                        Toast.makeText(activity, "Lecture MP4 impossible.", Toast.LENGTH_SHORT).show()
+                        true
+                    }
+                    seek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(sb: android.widget.SeekBar?, prog: Int, fromUser: Boolean) {
+                            if (fromUser) timeLbl.text = "${fmtMs(prog.toLong())} / ${fmtMs((sb?.max ?: 0).toLong())}"
+                        }
+                        override fun onStartTrackingTouch(sb: android.widget.SeekBar?) { userSeeking = true }
+                        override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                            userSeeking = false
+                            try { videoView.seekTo(sb?.progress ?: 0) } catch (_: Throwable) {}
+                        }
+                    })
+
+                    val ticker = object : Runnable {
+                        override fun run() {
+                            if (!dlg.isShowing) return
+                            try {
+                                if (!userSeeking && videoView.duration > 0) {
+                                    val pos = videoView.currentPosition
+                                    seek.progress = pos
+                                    timeLbl.text = "${fmtMs(pos.toLong())} / ${fmtMs(videoView.duration.toLong())}"
+                                }
+                            } catch (_: Throwable) {}
+                            mainHandler.postDelayed(this, 300L)
+                        }
+                    }
+                    tickRunnable = ticker
+                    mainHandler.postDelayed(ticker, 300L)
+
+                    // Scrollable chapters & transcript below player
+                    val bodyScroll = ScrollView(activity).apply { isFillViewport = true }
+                    val body = col().apply { setPadding(dp(16), dp(14), dp(16), dp(24)) }
+
+                    val chapters = StudyVideoRenderer.readChapters(activity, aid)
+                    if (chapters.isNotEmpty()) {
+                        body.addView(txt("CHAPITRES", 10.5f, ui.muted, true).apply { letterSpacing = 0.08f })
+                        body.addView(gap(8))
+                        val chScroll = HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false }
+                        val chRow = row()
+                        chapters.forEach { (label, startMs) ->
+                            val chip = row().apply {
+                                minimumHeight = dp(48)
+                                setPadding(dp(12), dp(8), dp(12), dp(8))
+                                background = ui.ripple(activity, ui.surface, 12, ui.edge)
+                                isClickable = true; isFocusable = true
+                                addView(txt(fmtMs(startMs), 11.5f, ui.clay, true).apply { setPadding(0, 0, dp(8), 0) })
+                                addView(txt(label, 12.5f, ui.ink, false).apply { maxLines = 1 })
+                                setOnClickListener {
+                                    try {
+                                        videoView.seekTo(startMs.toInt())
+                                        if (!videoView.isPlaying) { videoView.start(); syncOverlay(true) }
+                                    } catch (_: Throwable) {}
+                                }
+                            }
+                            chRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+                        }
+                        chScroll.addView(chRow)
+                        body.addView(chScroll)
+                        body.addView(gap(16))
+                    }
+
+                    body.addView(row().apply {
+                        addView(txt("TRANSCRIPTION SYNCHRONISÉE", 10.5f, ui.muted, true).apply { letterSpacing = 0.08f }, LinearLayout.LayoutParams(0, -2, 1f))
+                        if (onDownload != null) {
+                            addView(btn("Télécharger MP4", ui.clay, ui.onClay) { onDownload(artifact) })
+                        }
+                    })
+                    body.addView(gap(10))
+                    for (si in 0 until scenes.length()) {
+                        val sc = scenes.optJSONObject(si) ?: continue
+                        val startMs = chapters.getOrNull(si)?.second ?: 0L
+                        val card = col().apply {
+                            setPadding(dp(14), dp(12), dp(14), dp(12))
+                            background = ui.ripple(activity, ui.surface, 14, ui.edge)
+                            isClickable = true; isFocusable = true
+                            addView(row().apply {
+                                addView(ui.badge(activity, sc.optString("chapter").ifBlank { "Scène ${si + 1}" }, ui.clay, ui.tint))
+                                addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+                                if (chapters.isNotEmpty()) addView(txt(fmtMs(startMs), 11.5f, ui.muted, true))
+                            })
+                            addView(gap(6))
+                            addView(txt(sc.optString("title"), 14.5f, ui.ink, true))
+                            addView(gap(4))
+                            addView(txt(sc.optString("narration"), 13.5f, ui.inkSoft))
+                            setOnClickListener {
+                                if (chapters.isNotEmpty()) {
+                                    try {
+                                        videoView.seekTo(startMs.toInt())
+                                        if (!videoView.isPlaying) { videoView.start(); syncOverlay(true) }
+                                    } catch (_: Throwable) {}
+                                }
+                            }
+                        }
+                        body.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                    }
+                    bodyScroll.addView(body)
+                    rootCol.addView(bodyScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+                }
+
+                fun showRenderPrompt() {
+                    rootCol.removeAllViews()
+                    val wrap = col().apply {
+                        gravity = Gravity.CENTER
+                        setPadding(dp(28), dp(28), dp(28), dp(28))
+                    }
+                    wrap.addView(ui.iconBadge(activity, "video", 0xFFE11D48.toInt(), 0x18E11D48, 64, 30, 18), LinearLayout.LayoutParams(dp(64), dp(64)))
+                    wrap.addView(gap(16))
+                    wrap.addView(txt("Vidéo MP4 prête à être compilée", 19f, ui.ink, true).apply { gravity = Gravity.CENTER })
+                    wrap.addView(gap(8))
+                    wrap.addView(txt("La vidéo synchronise la voix off française avec les graphiques animés et les sous-titres en un vrai fichier .mp4 hors ligne (${scenes.length()} scènes).", 13.5f, ui.muted).apply { gravity = Gravity.CENTER })
+                    wrap.addView(gap(20))
+                    val pBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        max = 100; progress = 0; visibility = View.GONE
+                    }
+                    val statusTxt = txt("", 12.5f, ui.clay, true).apply { gravity = Gravity.CENTER; visibility = View.GONE }
+                    val renderBtn = btn("Générer la vidéo MP4", ui.clay, ui.onClay) {}
+                    renderBtn.setOnClickListener {
+                        renderBtn.isEnabled = false
+                        pBar.visibility = View.VISIBLE
+                        statusTxt.visibility = View.VISIBLE
+                        statusTxt.text = "Préparation…"
+                        renderCancelled = false
+                        Thread {
+                            try {
+                                val res = StudyVideoRenderer.renderToMp4(
+                                    context = activity,
+                                    artifactId = aid,
+                                    title = title,
+                                    payload = payload,
+                                    isCancelled = { renderCancelled },
+                                    onProgress = { pct, detail ->
+                                        mainHandler.post {
+                                            if (dlg.isShowing) {
+                                                pBar.progress = pct
+                                                statusTxt.text = detail
+                                            }
+                                        }
+                                    }
+                                )
+                                mainHandler.post {
+                                    if (dlg.isShowing && !renderCancelled) mountMp4Player(res.file)
+                                }
+                            } catch (e: Throwable) {
+                                mainHandler.post {
+                                    if (dlg.isShowing) {
+                                        renderBtn.isEnabled = true
+                                        pBar.visibility = View.GONE
+                                        statusTxt.text = e.message ?: "Rendu vidéo impossible."
+                                    }
+                                }
+                            }
+                        }.start()
+                    }
+                    wrap.addView(renderBtn, LinearLayout.LayoutParams(-1, -2))
+                    wrap.addView(gap(12))
+                    wrap.addView(pBar, LinearLayout.LayoutParams(-1, -2))
+                    wrap.addView(gap(6))
+                    wrap.addView(statusTxt, LinearLayout.LayoutParams(-1, -2))
+                    rootCol.addView(wrap, LinearLayout.LayoutParams(-1, -1))
+                }
+
+                val existingMp4 = StudyVideoRenderer.videoFileFor(activity, aid)
+                if (existingMp4.isFile && existingMp4.length() > 16_000L) {
+                    mountMp4Player(existingMp4)
+                } else {
+                    showRenderPrompt()
+                }
+            }
+
+            "presentation" -> {
+                val items = payload.optJSONArray("slides") ?: JSONArray()
                 var idx = 0
                 var autoPlay = false
 
@@ -487,7 +886,7 @@ internal object NotebookStudioViewer {
                     setPadding(dp(12), dp(8), dp(12), dp(12))
                 }
                 val prevBtn = btn("←", ui.surfaceWarm, ui.ink, ui.edge) {}
-                val playBtn = btn(if (isVideo) "▶  Lire avec voix off" else "🔊  Lire la slide", ui.clay, ui.onClay) {}
+                val playBtn = btn("Lire la slide", ui.clay, ui.onClay) {}
                 val nextBtn = btn("→", ui.surfaceWarm, ui.ink, ui.edge) {}
                 ctrlBar.addView(prevBtn, LinearLayout.LayoutParams(dp(56), -2).apply { marginEnd = dp(8) })
                 ctrlBar.addView(playBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
@@ -498,33 +897,21 @@ internal object NotebookStudioViewer {
                 fun showSlide() {
                     if (items.length() == 0) return
                     val obj = items.getJSONObject(idx)
-                    val htmlDoc = if (isVideo) buildVideoSceneHtml(obj, idx, items.length(), title)
-                    else buildPresentationSlideHtml(obj, idx, items.length(), title)
+                    val htmlDoc = buildPresentationSlideHtml(obj, idx, items.length(), title)
                     web.loadDataWithBaseURL("https://nemesis.local/", htmlDoc, "text/html", "utf-8", null)
-                    val narr = obj.optString(if (isVideo) "narration" else "speaker_notes")
+                    val narr = obj.optString("speaker_notes")
                     notesBox.text = "${idx + 1}/${items.length()}  ·  " + narr.ifBlank { obj.optString("title") }
                 }
 
                 tts = StudyTtsPlayer(
                     activity,
-                    onSegmentDone = { utt ->
-                        if (isVideo && autoPlay && utt.startsWith("vid_")) {
-                            if (idx + 1 < items.length()) {
-                                idx++; showSlide()
-                                val nextText = items.getJSONObject(idx).optString("narration")
-                                tts?.speak(nextText, "vid_$idx", "B")
-                            } else {
-                                autoPlay = false
-                                playBtn.text = "▶  Rejouer la vidéo"
-                            }
-                        } else if (!isVideo) {
-                            autoPlay = false
-                            playBtn.text = "🔊  Lire la slide"
-                        }
+                    onSegmentDone = {
+                        autoPlay = false
+                        playBtn.text = "Lire la slide"
                     },
                     onError = {
                         autoPlay = false
-                        playBtn.text = if (isVideo) "▶  Lire avec voix off" else "🔊  Lire la slide"
+                        playBtn.text = "Lire la slide"
                     }
                 )
 
@@ -532,26 +919,26 @@ internal object NotebookStudioViewer {
                     if (items.length() == 0) return@setOnClickListener
                     if (autoPlay) {
                         autoPlay = false; tts?.stop()
-                        playBtn.text = if (isVideo) "▶  Reprendre" else "🔊  Lire la slide"
+                        playBtn.text = "Lire la slide"
                     } else {
                         autoPlay = true
-                        val narr = items.getJSONObject(idx).optString(if (isVideo) "narration" else "speaker_notes")
+                        val narr = items.getJSONObject(idx).optString("speaker_notes")
                             .ifBlank { items.getJSONObject(idx).optString("title") }
-                        playBtn.text = "⏸  Pause"
-                        tts?.speak(narr, if (isVideo) "vid_$idx" else "sld_$idx", "B")
+                        playBtn.text = "Pause"
+                        tts?.speak(narr, "sld_$idx", "B")
                     }
                 }
                 prevBtn.setOnClickListener {
                     if (items.length() == 0) return@setOnClickListener
                     tts?.stop(); autoPlay = false
-                    playBtn.text = if (isVideo) "▶  Lire avec voix off" else "🔊  Lire la slide"
+                    playBtn.text = "Lire la slide"
                     idx = if (idx == 0) items.length() - 1 else idx - 1
                     showSlide()
                 }
                 nextBtn.setOnClickListener {
                     if (items.length() == 0) return@setOnClickListener
                     tts?.stop(); autoPlay = false
-                    playBtn.text = if (isVideo) "▶  Lire avec voix off" else "🔊  Lire la slide"
+                    playBtn.text = "Lire la slide"
                     idx = (idx + 1) % items.length()
                     showSlide()
                 }
@@ -867,6 +1254,28 @@ p{margin:0;font-size:13.5px;color:#475569;line-height:1.5}
         val payload = artifact.optJSONObject("payload") ?: JSONObject()
         val base = slug(title)
 
+        if (kind == "video_explainer") {
+            val aid = artifact.optString("id")
+            val cached = if (aid.isNotBlank()) StudyVideoRenderer.videoFileFor(context, aid) else null
+            val mp4Source = if (cached != null && cached.isFile && cached.length() > 16_000L) {
+                cached
+            } else {
+                try {
+                    StudyVideoRenderer.renderToMp4(context, aid.ifBlank { "exp_${System.nanoTime()}" }, title, payload).file
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            if (mp4Source != null && mp4Source.isFile && mp4Source.length() > 16_000L) {
+                val copy = java.io.File.createTempFile("studio-dl-", ".mp4", cacheDir)
+                mp4Source.copyTo(copy, overwrite = true)
+                return ExportBundle("$base.mp4", "video/mp4", copy)
+            }
+            val html = buildStandaloneVideoHtml(title, payload)
+            val f = java.io.File.createTempFile("studio-dl-", ".html", cacheDir)
+            f.writeText(html, Charsets.UTF_8)
+            return ExportBundle("$base.html", "text/html", f)
+        }
         if (kind == "audio_overview") {
             val wav = trySynthesizePodcastWav(context, payload, cacheDir)
             if (wav != null && wav.length() > 100) {
@@ -1030,16 +1439,22 @@ show();</script></body></html>"""
 <title>${safeHtmlEscape(title)}</title>
 <style>body{margin:0;background:#eef2f7;color:#0f172a;font-family:-apple-system,Segoe UI,Roboto,sans-serif;display:flex;flex-direction:column;min-height:100vh}
 .wrap{flex:1;display:flex;align-items:center;justify-content:center;padding:24px}
-.slide{max-width:900px;width:100%;background:#fff;border:1px solid #cbd5e1;border-radius:18px;padding:34px;box-shadow:0 12px 30px rgba(15,23,42,.06)}
+.slide{max-width:900px;width:100%;background:#fff;border:1px solid #cbd5e1;border-top:5px solid #2563eb;border-radius:18px;padding:34px;box-shadow:0 12px 30px rgba(15,23,42,.06)}
 .idx{font-size:11px;font-weight:700;letter-spacing:.1em;color:#2563eb;text-transform:uppercase}
+.hl{margin:12px 0;padding:12px 14px;border-left:4px solid #2563eb;background:#eff6ff;border-radius:10px;font-weight:700;color:#1d4ed8}
+.svgbox{margin:14px 0;text-align:center}.svgbox svg{max-width:100%;max-height:220px;height:auto}
 h1{font-size:28px;margin:8px 0 18px}ul{font-size:17px;line-height:1.65;padding-left:22px}.notes{margin-top:22px;padding:12px 14px;background:#f8fafc;border-radius:10px;font-size:13.5px;color:#475569}
 .nav{display:flex;gap:12px;justify-content:center;padding:16px}button{background:#2563eb;color:#fff;border:0;border-radius:10px;padding:10px 18px;cursor:pointer;font-size:14px}button.alt{background:#fff;color:#0f172a;border:1px solid #cbd5e1}</style></head><body>
-<div class="wrap"><div class="slide"><div class="idx" id="idx"></div><h1 id="t"></h1><ul id="b"></ul><div class="notes" id="n"></div></div></div>
+<div class="wrap"><div class="slide" id="card"><div class="idx" id="idx"></div><h1 id="t"></h1><div class="hl" id="hl"></div><div class="svgbox" id="sv"></div><ul id="b"></ul><div class="notes" id="n"></div></div></div>
 <div class="nav"><button class="alt" onclick="go(-1)">← Précédent</button><button onclick="go(1)">Suivant →</button></div>
 <script>const D=$arrJson;let i=0;
-function show(){const s=D[i]||{};document.getElementById('idx').textContent='DIAPOSITIVE '+(i+1)+' / '+D.length;
+function show(){const s=D[i]||{};const ac=/^#[0-9a-fA-F]{6}$/.test(s.accent||'')?s.accent:'#2563eb';
+document.getElementById('card').style.borderTopColor=ac;
+const idx=document.getElementById('idx');idx.style.color=ac;idx.textContent=(s.kicker?(s.kicker+' · '):'')+'DIAPOSITIVE '+(i+1)+' / '+D.length;
 document.getElementById('t').textContent=s.title||'';
-const ul=document.getElementById('b');ul.innerHTML='';(s.bullets||[]).forEach(x=>{const li=document.createElement('li');li.textContent=x;ul.appendChild(li);});
+const hl=document.getElementById('hl');hl.textContent=s.highlight||'';hl.style.display=s.highlight?'block':'none';hl.style.borderLeftColor=ac;hl.style.color=ac;
+const sv=document.getElementById('sv');sv.innerHTML=String(s.svg||'').replace(/<script[\s\S]*?<\/script>/gi,'');sv.style.display=s.svg?'block':'none';
+const ul=document.getElementById('b');ul.innerHTML='';(s.points||s.bullets||[]).forEach(x=>{const li=document.createElement('li');li.textContent=x;ul.appendChild(li);});
 const n=document.getElementById('n');n.textContent=s.speaker_notes||'';n.style.display=s.speaker_notes?'block':'none';}
 function go(d){i=(i+d+D.length)%Math.max(1,D.length);show();}
 document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')go(1);if(e.key==='ArrowLeft')go(-1);});show();</script></body></html>"""
@@ -1055,13 +1470,17 @@ document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')go(1);if(e.key==
 .opt{display:block;width:100%;text-align:left;margin:8px 0;padding:11px 14px;border-radius:10px;border:1px solid #cbd5e1;background:#fff;cursor:pointer;font-size:14.5px}
 .opt.ok{background:#dcfce7;border-color:#16a34a}.opt.ko{background:#fee2e2;border-color:#dc2626}
 .exp{margin-top:8px;font-size:13px;color:#475569;background:#f1f5f9;padding:10px;border-radius:8px;display:none}</style></head><body>
-<h1>${safeHtmlEscape(title)}</h1><div id="score"></div><div id="app"></div>
+<h1>${safeHtmlEscape(title)}</h1><div id="score" style="margin-bottom:14px;font-weight:700;color:#2563eb"></div><div id="app"></div>
 <script>const Q=$arrJson;let ok=0,done=0;const app=document.getElementById('app');
 Q.forEach((q,qi)=>{const c=document.createElement('div');c.className='card';
 const h=document.createElement('h3');h.textContent=(qi+1)+'. '+(q.question||'');c.appendChild(h);
 const exp=document.createElement('div');exp.className='exp';exp.textContent=q.explanation||'';
-let locked=false;(q.options||[]).forEach((o,oi)=>{const b=document.createElement('button');b.className='opt';b.textContent=o;
-b.onclick=()=>{if(locked)return;locked=true;done++;if(oi===q.correct_index){b.classList.add('ok');ok++;}else{b.classList.add('ko');const good=c.querySelectorAll('.opt')[q.correct_index];if(good)good.classList.add('ok');}
+const raw=(q.answer_index!==undefined?q.answer_index:(q.correct_index!==undefined?q.correct_index:0));
+const orig=(q.options||[]).map((t,idx)=>({t,right:idx===raw}));
+for(let k=orig.length-1;k>0;k--){const r=Math.floor(Math.random()*(k+1));const tmp=orig[k];orig[k]=orig[r];orig[r]=tmp;}
+const correct=Math.max(0,orig.findIndex(x=>x.right));
+let locked=false;orig.forEach((o,oi)=>{const b=document.createElement('button');b.className='opt';b.textContent=String.fromCharCode(65+oi)+'. '+o.t;
+b.onclick=()=>{if(locked)return;locked=true;done++;if(oi===correct){b.classList.add('ok');ok++;}else{b.classList.add('ko');const good=c.querySelectorAll('.opt')[correct];if(good)good.classList.add('ok');}
 if(q.explanation)exp.style.display='block';document.getElementById('score').textContent='Score : '+ok+' / '+done;};c.appendChild(b);});
 c.appendChild(exp);app.appendChild(c);});</script></body></html>"""
     }

@@ -49,9 +49,14 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
 
     private val auth = Firebase.auth
 
-    private fun requireUserId(): String =
-        auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+    private fun requireUserId(expectedUid: String? = null): String {
+        val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("Utilisateur non connecté avec Google.")
+        if (!expectedUid.isNullOrBlank() && uid != expectedUid) {
+            throw CancellationException("Le compte Google actif a changé.")
+        }
+        return uid
+    }
 
     private fun safeDocId(raw: String): String =
         raw.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120).ifBlank { "item" }
@@ -154,11 +159,12 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
         darkMode: Boolean,
         serifResponses: Boolean,
         memoryEnabled: Boolean,
-        customInstructions: String
+        customInstructions: String,
+        expectedUid: String? = null
     ): Result<Unit> {
         var path = "users/unauthenticated"
         return try {
-            val uid = requireUserId()
+            val uid = requireUserId(expectedUid)
             val user = auth.currentUser
             val docRef = db.collection("users").document(uid)
             path = docRef.path
@@ -209,10 +215,10 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun backupSingleSession(sessionJson: JSONObject): Result<Unit> {
+    suspend fun backupSingleSession(sessionJson: JSONObject, expectedUid: String? = null): Result<Unit> {
         var path = "users/unauthenticated/conversations"
         return try {
-            val uid = requireUserId()
+            val uid = requireUserId(expectedUid)
             val rawSid = sessionJson.optString("id")
             if (rawSid.isBlank()) return Result.success(Unit)
             val sid = safeDocId(rawSid)
@@ -371,10 +377,10 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun backupAllFromLocal(context: Context, bundleJsonStr: String): Result<CloudBackupSummary> {
+    suspend fun backupAllFromLocal(context: Context, bundleJsonStr: String, expectedUid: String? = null): Result<CloudBackupSummary> {
         var path = "users/unauthenticated"
         return try {
-            val uid = requireUserId()
+            val uid = requireUserId(expectedUid)
             path = "users/$uid"
             val bundle = JSONObject(bundleJsonStr)
             val prefs = bundle.optJSONObject("preferences") ?: JSONObject()
@@ -510,10 +516,10 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun fetchRestoreBundle(context: Context): Result<CloudRestoreSummary> {
+    suspend fun fetchRestoreBundle(context: Context, expectedUid: String? = null): Result<CloudRestoreSummary> {
         var path = "users/unauthenticated"
         return try {
-            val uid = requireUserId()
+            val uid = requireUserId(expectedUid)
             val userRef = db.collection("users").document(uid)
             path = userRef.path
 
@@ -522,10 +528,11 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
             var profileRestored = false
             val prefsJson = JSONObject()
             if (profile != null) {
+                requireUserId(uid)
                 profileRestored = true
                 StudioDesign.saveProfile(
                     context = context,
-                    name = profile.displayName.ifBlank { StudioDesign.userName },
+                    name = profile.displayName.ifBlank { auth.currentUser?.displayName.orEmpty() },
                     role = profile.role,
                     bio = profile.bio,
                     style = profile.responseStyle
@@ -630,6 +637,7 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
                 .put("sessions", sessionsArr)
                 .put("automations", autosArr)
 
+            requireUserId(uid)
             Result.success(
                 CloudRestoreSummary(
                     profileRestored = profileRestored,
@@ -972,10 +980,10 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun fetchProvidersFromCloud(): Result<JSONObject> {
+    suspend fun fetchProvidersFromCloud(expectedUid: String? = null): Result<JSONObject> {
         var path = "users/unauthenticated/providers"
         return try {
-            val uid = requireUserId()
+            val uid = requireUserId(expectedUid)
             val col = db.collection("users").document(uid).collection("providers")
             path = col.path
             val snap = col.get().awaitResult()
