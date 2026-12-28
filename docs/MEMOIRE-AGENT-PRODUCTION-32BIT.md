@@ -14,7 +14,9 @@
 > `main` fusionné (`c7ddbae`), pipeline de nouveau complète —
 > armeabi-v7a + x86 + arm64-v8a signés avec le **bundle unique**
 > `NEMESIS_SIGNING_BUNDLE_B64` (confirmé : aucune annotation éphémère),
-> émulateur x86 restauré (Alpine OK 47 s, Debian OK 660 s).
+> émulateur x86 restauré (Alpine OK 47 s, Debian OK 660 s). Connexion
+> Google confirmée par l'utilisateur sur les 3 versions après ajout
+> des empreintes de release dans Firebase (2026-12-28).
 >
 > Voir aussi `docs/BUILD-32BIT-CI.md` (workflow détaillé) et les règles
 > du dépôt dans `AGENTS.md` (aucun secret/token dans Git, ne jamais
@@ -53,6 +55,15 @@
    partagent la même clé → mises à jour installables par-dessus. Sans
    ce secret, fallback éphémère par run (désinstallation requise).
    Le bundle de secours est dans `nemesis-signing-backup/` (ignoré Git).
+   Empreintes de cette clé de release, enregistrées dans Firebase
+   `nemesis-e0be2` (`com.nemesis.apk`) le 2026-12-28 : SHA-1
+   `1D:66:E0:39:5D:57:5E:88:50:C4:C6:8B:83:26:72:2C:13:19:20:B5`,
+   SHA-256
+   `E7:BE:A7:6A:01:EC:3C:38:8C:20:AE:2C:E4:7D:48:E9:AC:3F:4A:88:81:CE:67:B6:3A:3B:12:7C:F1:DB:50:00`.
+   Sans cet enregistrement, Google Sign-In et le connecteur Workspace
+   reviennent en « annulation » après le choix du compte. L'empreinte
+   `7f19…470d2` du `google-services.json` versionné est celle du
+   `debug.keystore` AI Studio, pas une clé de release.
 
 Prérequis CI déjà dans le workflow (ne pas retirer) : Java 21,
 **Python 3.11** (exigé par Chaquopy), SDK `platforms;android-36`,

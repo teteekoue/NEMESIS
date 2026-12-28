@@ -179,35 +179,32 @@ les annotations du run `52243846895` : la clé persistante du bundle CI a
 alors que le client OAuth Android enregistré pour `com.nemesis.apk`
 dans `app/google-services.json` (projet Firebase `nemesis-e0be2`)
 déclare `7F:19:DF:49:68:C0:68:B8:3E:34:4E:0F:86:12:82:94:B0:84:70:D2`.
-L'aperçu AI Studio fonctionnait parce qu'il est signé avec cette
-ancienne clé. Google (Credential Manager comme l'ancien `GoogleSignIn`
-des connecteurs) exige la correspondance **package + SHA-1 de la clé de
+L'enregistrement ne contenait que l'empreinte du `debug.keystore`
+(aperçu AI Studio en build debug) ; la clé de release CI y était
+absente. Google (Credential Manager comme l'ancien `GoogleSignIn` des
+connecteurs) exige la correspondance **package + SHA-1 de la clé de
 signature** côté projet ; sans elle, le sélecteur de compte revient en
 « annulation ».
 
-Correctif requis (console Firebase du propriétaire, projet
-`nemesis-e0be2` → Paramètres du projet → Vos applications →
-`com.nemesis.apk` → Ajouter une empreinte) : enregistrer les deux
-empreintes ci-dessus, activer le fournisseur Google dans Authentication
-ainsi que les API Drive/Docs/Sheets de la connexion Workspace, puis
-redescendre le `google-services.json` mis à jour. La CI signale
-désormais tout écart SHA-1 par une annotation `Google OAuth SHA1
-mismatch` (job build) et les messages d'erreur de l'app distinguent le
+**Résolution (2026-12-28)** : le propriétaire a ajouté les deux
+empreintes de release ci-dessus aux empreintes de `com.nemesis.apk`
+dans Firebase (`nemesis-e0be2`), en conservant la clé de release déjà
+configurée dans les secrets CI — aucun changement de clé, aucun
+rebuild nécessaire (le contrôle est côté serveur). Il a ensuite
+installé les trois versions du run `52251951527` et confirmé la
+**connexion Google réussie sur les trois** (armeabi-v7a, x86,
+arm64-v8a). Les messages d'erreur de l'app distinguent toujours le
 code 10 (developer error/OAuth) d'une vraie annulation (12501).
-**Ne pas livrer de build « 1.0.0 corrigée » tant que l'annotation
-mismatch est présente.**
 
-Mise à jour du même jour : la CI sélectionne désormais automatiquement,
-parmi les secrets présents, le keystore dont l'empreinte correspond à
-l'enregistrement OAuth (SHA-1 `7f19df49…470d2` / SHA-256
-`f1628fd4…5eb3`, capture du propriétaire). Pour signer les builds avec
-cette clé sans modifier AI Studio, il suffit de déposer le fichier
-`my-upload-key.jks` du projet AI Studio dans les secrets GitHub sous la
-forme legacy (`NEMESIS_KEYSTORE_BASE64` + `NEMESIS_KEYSTORE_PASSWORD` +
-`NEMESIS_KEY_PASSWORD` + `NEMESIS_KEY_ALIAS=upload`) : les annotations
-du job affichent alors `Signing key selected: legacy` et l'annotation
-mismatch disparaît. Sans ce fichier, aucune empreinte seule ne peut
-signer un APK.
+Hygiène différée (pas un bug runtime) : le `app/google-services.json`
+versionné déclare encore l'empreinte debug `7f19…470d2` ; l'ajout en
+console Firebase suffit au runtime. Un futur rafraîchissement du
+fichier téléchargé depuis Firebase fera aussi disparaître l'annotation
+CI `Google OAuth SHA1 mismatch` (qui compare au JSON du dépôt).
+La CI sélectionne par ailleurs toujours automatiquement, parmi les
+secrets présents, un keystore legacy dont l'empreinte correspondrait
+à l'enregistrement du JSON ; la clé effectivement utilisée reste le
+bundle de release.
 
 ## Validation du 2026-12-27 (run 52116633408, commit 607c660, beta.22/code 27) — preuves hôte
 
