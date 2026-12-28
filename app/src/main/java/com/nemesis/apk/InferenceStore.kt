@@ -49,6 +49,7 @@ internal object InferenceStore {
     }
 
     fun engine(c: Context) = prefs(c).getString("engine", NEM) ?: NEM
+    fun engineExplicitlyChosen(c: Context): Boolean = prefs(c).getBoolean("engine_explicit", false)
 
     fun title(c: Context): String {
         val id = engine(c)
@@ -66,7 +67,11 @@ internal object InferenceStore {
     fun activeModelLabel(c: Context): String {
         val id = engine(c)
         return when {
-            id == TH -> shortModelName(selected(c))
+            id == TH -> {
+                val chosen = selected(c)
+                if (chosen.isBlank() && hasBundledKey()) "TokenHarbor · secret prêt"
+                else shortModelName(chosen)
+            }
             isCustom(id) -> {
                 val p = customProvider(c, id)
                 val m = p?.optString("model").orEmpty()
@@ -74,6 +79,12 @@ internal object InferenceStore {
             }
             else -> title(c)
         }
+    }
+
+    fun activeTokenHarborFallbackModel(c: Context): String {
+        val sel = selected(c)
+        if (sel.isNotBlank()) return sel
+        return pickDefaultFreeModel(models(c)).orEmpty()
     }
 
     fun shortModelName(id: String): String {
@@ -170,6 +181,10 @@ internal object InferenceStore {
         if (isCustom(cur)) {
             return readCustomKey(c, cur)
         }
+        return readTokenHarborKey(c, expected)
+    }
+
+    @Synchronized fun readTokenHarborKey(c: Context, expected: Long): String {
         check(expected == revision(c)) { "La clé a changé." }
         val encoded = prefs(c).getString("sealed", null)
         if (encoded != null) return unseal(encoded)
@@ -297,7 +312,7 @@ internal object InferenceStore {
         prefs(c).edit().putString("cfg:$id", cfg.toString()).apply()
     }
 
-    @Synchronized fun select(c: Context, id: String): Boolean {
+    @Synchronized fun select(c: Context, id: String, explicit: Boolean = true): Boolean {
         if (id == TH && hasKey(c) && model(c) == null) {
             pickDefaultFreeModel(models(c))?.let { prefs(c).edit().putString("model", it).commit() }
         }
@@ -308,7 +323,9 @@ internal object InferenceStore {
             else -> false
         }
         if (!valid) return false
-        prefs(c).edit().putString("engine", id).apply()
+        val ed = prefs(c).edit().putString("engine", id)
+        if (explicit) ed.putBoolean("engine_explicit", true)
+        ed.apply()
         RuntimeUse.selectionChanged(c.applicationContext)
         return true
     }
@@ -346,5 +363,129 @@ internal object InferenceStore {
             else -> "{}"
         }
         return Route(id, opts, revision(c))
+    }
+
+    /**
+     * Exports configured providers, active engine preference, and API keys for owner-isolated
+     * cloud backup. Keys are decrypted strictly in memory and never logged.
+     */
+    @Synchronized fun exportForCloud(c: Context): JSONObject {
+        val root = JSONObject()
+        root.put("engine", engine(c))
+        root.put("tokenharbor_model", selected(c))
+        val thSealed = prefs(c).getString("sealed", null)
+        if (!thSealed.isNullOrBlank()) {
+            try {
+                root.put("tokenharbor_key", unseal(thSealed))
+            } catch (_: Throwable) {
+                // Skip unreadable keystore entry rather than aborting backup
+            }
+        }
+        val customArr = JSONArray()
+        for (p in customProviders(c)) {
+            val id = p.optString("id")
+            if (!isCustom(id)) continue
+            val copy = JSONObject(p.toString())
+            val encodedKey = prefs(c).getString("custom_key:$id", null)
+            if (!encodedKey.isNullOrBlank()) {
+                try {
+                    copy.put("api_key", unseal(encodedKey))
+                } catch (_: Throwable) {
+                    // Skip unreadable key
+                }
+            }
+            customArr.put(copy)
+        }
+        root.put("custom_providers", customArr)
+        return root
+    }
+
+    /**
+     * Restores provider configurations and API keys from cloud backup, merging custom providers
+     * by ID and re-sealing keys with AndroidKeyStore. Returns the number of restored entries.
+     */
+    @Synchronized fun importFromCloud(c: Context, payload: JSONObject): Int {
+        var restored = 0
+        val thKey = payload.optString("tokenharbor_key").trim()
+        val thModel = payload.optString("tokenharbor_model").trim()
+        val p = prefs(c)
+        val ed = p.edit()
+        var touched = false
+
+        if (thKey.isNotEmpty() && Regex("[!-~]{8,512}").matches(thKey)) {
+            try {
+                ed.putString("sealed", seal(thKey))
+                touched = true
+                restored++
+            } catch (_: Throwable) {
+                // Ignore keystore failure
+            }
+        }
+        if (thModel.isNotEmpty()) {
+            ed.putString("model", thModel.take(200))
+            touched = true
+        }
+
+        val incomingCustom = payload.optJSONArray("custom_providers") ?: JSONArray()
+        if (incomingCustom.length() > 0) {
+            val merged = customProviders(c).associateBy { it.optString("id") }.toMutableMap()
+            for (i in 0 until incomingCustom.length()) {
+                val item = incomingCustom.optJSONObject(i) ?: continue
+                val id = item.optString("id").trim()
+                val name = item.optString("name").trim().take(40)
+                val baseUrl = item.optString("base_url").trim().trimEnd('/')
+                val model = item.optString("model").trim().take(180)
+                if (!isCustom(id) || name.isEmpty() || model.isEmpty()) continue
+                if (!baseUrl.startsWith("https://") && !baseUrl.startsWith("http://")) continue
+
+                val entry = JSONObject()
+                    .put("id", id)
+                    .put("name", name)
+                    .put("base_url", baseUrl)
+                    .put("model", model)
+                    .put("temperature", item.optDouble("temperature", 0.2).coerceIn(0.0, 2.0))
+                    .put("max_tokens", item.optInt("max_tokens", 4096).coerceIn(64, 131072))
+                    .put("context_length", item.optInt("context_length", 128000).coerceIn(2048, 2_000_000))
+                    .put("top_p", item.optDouble("top_p", 0.9).coerceIn(0.05, 1.0))
+                    .put("tools_enabled", item.optBoolean("tools_enabled", true))
+                    .put("reasoning_effort", item.optString("reasoning_effort", "").trim().take(40))
+
+                merged[id] = entry
+                val rawKey = item.optString("api_key").trim()
+                if (rawKey.isNotEmpty() && Regex("[!-~]{4,512}").matches(rawKey)) {
+                    try {
+                        ed.putString("custom_key:$id", seal(rawKey))
+                    } catch (_: Throwable) {
+                        // Ignore keystore failure for this entry
+                    }
+                }
+                restored++
+                touched = true
+            }
+            val arr = JSONArray()
+            merged.values.forEach { arr.put(it) }
+            ed.putString(CUSTOM_LIST_KEY, arr.toString())
+        }
+
+        val desiredEngine = payload.optString("engine").trim()
+        if (desiredEngine.isNotEmpty()) {
+            val canUse = when {
+                desiredEngine == NEM || desiredEngine == OFF -> true
+                desiredEngine == TH -> thKey.isNotEmpty() || hasKey(c)
+                isCustom(desiredEngine) -> true
+                else -> false
+            }
+            if (canUse) {
+                ed.putString("engine", desiredEngine)
+                touched = true
+            }
+        }
+
+        if (touched) {
+            ed.putLong("revision", revision(c) + 1)
+            ed.commit()
+            RuntimeUse.selectionChanged(c.applicationContext)
+        }
+        return restored
     }
 }

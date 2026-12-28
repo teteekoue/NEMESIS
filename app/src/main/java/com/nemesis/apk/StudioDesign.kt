@@ -551,6 +551,79 @@ internal class StudioGlyph(context: Context, private val symbol: String, private
                 p.style = Paint.Style.FILL
                 path(7.5f, 5.5f, 19f, 12f, 7.5f, 18.5f, 7.5f, 5.5f)
             }
+            "pause" -> {
+                p.style = Paint.Style.FILL
+                c.drawRoundRect(6.5f, 5.5f, 10.5f, 18.5f, 1.5f, 1.5f, p)
+                c.drawRoundRect(13.5f, 5.5f, 17.5f, 18.5f, 1.5f, 1.5f, p)
+            }
+            "graduation", "study" -> {
+                path(2.5f, 9.5f, 12f, 4.5f, 21.5f, 9.5f, 12f, 14.5f, 2.5f, 9.5f)
+                path(6f, 11.5f, 6f, 16.5f, 12f, 19.5f, 18f, 16.5f, 18f, 11.5f)
+                path(21.5f, 9.5f, 21.5f, 15.5f)
+            }
+            "podcast" -> {
+                path(7.5f, 15.5f, 7.5f, 18.5f, 16.5f, 18.5f, 16.5f, 15.5f)
+                c.drawCircle(12f, 10f, 3.2f, p)
+                path(5.5f, 10f, 6.2f, 6.5f, 9.2f, 4.2f, 14.8f, 4.2f, 17.8f, 6.5f, 18.5f, 10f)
+                path(12f, 13.2f, 12f, 20.5f)
+            }
+            "video" -> {
+                rect(3f, 6f, 13f, 12f, 2.5f)
+                path(16f, 10f, 21f, 7f, 21f, 17f, 16f, 14f)
+            }
+            "slides" -> {
+                rect(3f, 4.5f, 18f, 12f, 2.2f)
+                path(12f, 16.5f, 12f, 20f)
+                path(8.5f, 20f, 15.5f, 20f)
+                path(7.5f, 9f, 16.5f, 9f)
+                path(7.5f, 12.5f, 13f, 12.5f)
+            }
+            "chart" -> {
+                path(4f, 19.5f, 20f, 19.5f)
+                rect(5.5f, 12f, 3.2f, 7.5f, 0.8f)
+                rect(10.4f, 7.5f, 3.2f, 12f, 0.8f)
+                rect(15.3f, 4.5f, 3.2f, 15f, 0.8f)
+            }
+            "mindmap" -> {
+                c.drawCircle(12f, 12f, 2.8f, p)
+                c.drawCircle(5f, 6f, 2f, p)
+                c.drawCircle(19f, 6f, 2f, p)
+                c.drawCircle(5f, 18f, 2f, p)
+                c.drawCircle(19f, 18f, 2f, p)
+                path(9.8f, 10.2f, 6.6f, 7.4f)
+                path(14.2f, 10.2f, 17.4f, 7.4f)
+                path(9.8f, 13.8f, 6.6f, 16.6f)
+                path(14.2f, 13.8f, 17.4f, 16.6f)
+            }
+            "table" -> {
+                rect(3.5f, 4.5f, 17f, 15f, 2.2f)
+                path(3.5f, 9.5f, 20.5f, 9.5f)
+                path(3.5f, 14.5f, 20.5f, 14.5f)
+                path(9.8f, 9.5f, 9.8f, 19.5f)
+            }
+            "quiz" -> {
+                c.drawCircle(12f, 12f, 8.5f, p)
+                path(9.5f, 9.2f, 10.5f, 7.4f, 13.5f, 7.4f, 14.5f, 9.2f, 13.5f, 11.4f, 12f, 12.2f, 12f, 13.6f)
+                p.style = Paint.Style.FILL
+                c.drawCircle(12f, 16.5f, 1.1f, p)
+            }
+            "cards" -> {
+                rect(4.5f, 6.5f, 13f, 13f, 2.2f)
+                path(8.5f, 6.5f, 8.5f, 4.5f, 20f, 4.5f, 20f, 15.5f, 17.5f, 15.5f)
+                path(7.5f, 11.5f, 14.5f, 11.5f)
+                path(7.5f, 15f, 12f, 15f)
+            }
+            "timeline" -> {
+                path(4f, 12f, 20f, 12f)
+                p.style = Paint.Style.FILL
+                c.drawCircle(6.5f, 12f, 2.1f, p)
+                c.drawCircle(12f, 12f, 2.1f, p)
+                c.drawCircle(17.5f, 12f, 2.1f, p)
+                p.style = Paint.Style.STROKE
+                path(6.5f, 12f, 6.5f, 7f)
+                path(12f, 12f, 12f, 17f)
+                path(17.5f, 12f, 17.5f, 7f)
+            }
             else -> {
                 c.drawCircle(12f, 12f, 8f, p)
                 p.style = Paint.Style.FILL

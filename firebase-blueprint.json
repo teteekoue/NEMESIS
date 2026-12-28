@@ -1,0 +1,488 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated NEMESIS user profile, appearance, and assistant preferences synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name (up to 60 chars)."
+        },
+        "email": {
+          "type": "string",
+          "description": "User email address from Google Sign-In."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional Google profile photo URL."
+        },
+        "role": {
+          "type": "string",
+          "description": "Optional user role or occupation."
+        },
+        "bio": {
+          "type": "string",
+          "description": "Optional personalization bio."
+        },
+        "responseStyle": {
+          "type": "string",
+          "enum": ["balanced", "concise", "detailed", "technical"],
+          "description": "Preferred assistant response style."
+        },
+        "darkMode": {
+          "type": "boolean",
+          "description": "Whether dark mode is enabled."
+        },
+        "serifResponses": {
+          "type": "boolean",
+          "description": "Whether editorial serif font is enabled for assistant answers."
+        },
+        "memoryEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic memory is enabled."
+        },
+        "customInstructions": {
+          "type": "string",
+          "description": "Custom system instructions (up to 4000 chars)."
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last sync (FieldValue.serverTimestamp())."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "displayName", "email", "responseStyle", "darkMode", "serifResponses", "memoryEnabled", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A user's NEMESIS conversation metadata synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title (up to 160 chars)."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["work", "code", "chat"],
+          "description": "Conversation mode."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the conversation is pinned."
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Optional associated project ID."
+        },
+        "workspaceName": {
+          "type": "string",
+          "description": "Optional local workspace folder label."
+        },
+        "conversationUrl": {
+          "type": "string",
+          "description": "Optional remote DeepSeek conversation URL."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Number of synced messages in this conversation."
+        },
+        "localCreated": {
+          "type": "number",
+          "description": "Original SQLite epoch seconds timestamp."
+        },
+        "localUpdated": {
+          "type": "number",
+          "description": "Original SQLite epoch seconds updated timestamp."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "title", "mode", "pinned", "messageCount", "localCreated", "localUpdated", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual message inside a user's conversation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "Parent conversation ID."
+        },
+        "localId": {
+          "type": "integer",
+          "description": "Original SQLite integer message ID for deterministic ordering."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant", "tool", "error"],
+          "description": "Message author role."
+        },
+        "text": {
+          "type": "string",
+          "description": "Message text content (bounded under Firestore doc limit)."
+        },
+        "phase": {
+          "type": "string",
+          "description": "Optional message phase label."
+        },
+        "durationMs": {
+          "type": "integer",
+          "description": "Optional assistant generation duration in ms."
+        },
+        "rating": {
+          "type": "integer",
+          "description": "Local feedback rating (-1, 0, 1)."
+        },
+        "localCreated": {
+          "type": "number",
+          "description": "Original SQLite epoch seconds timestamp."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "sessionId", "localId", "role", "text", "phase", "rating", "localCreated", "createdAt", "updatedAt"]
+    },
+    "MemoryItem": {
+      "title": "MemoryItem",
+      "description": "Persistent user memory entry retained by NEMESIS.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "content": {
+          "type": "string",
+          "description": "Memory text (1 to 1000 chars)."
+        },
+        "localCreated": {
+          "type": "number",
+          "description": "Original SQLite epoch seconds timestamp."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "content", "localCreated", "createdAt", "updatedAt"]
+    },
+    "ProjectItem": {
+      "title": "ProjectItem",
+      "description": "NEMESIS Code project metadata and instructions.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Project display name."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["code", "work"],
+          "description": "Project mode."
+        },
+        "instructions": {
+          "type": "string",
+          "description": "Project-level custom instructions."
+        },
+        "localCreated": {
+          "type": "number",
+          "description": "Original SQLite epoch seconds timestamp."
+        },
+        "localUpdated": {
+          "type": "number",
+          "description": "Original SQLite epoch seconds updated timestamp."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "name", "mode", "instructions", "localCreated", "localUpdated", "createdAt", "updatedAt"]
+    },
+    "AutomationItem": {
+      "title": "AutomationItem",
+      "description": "Scheduled automation task metadata synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "Linked conversation session ID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Automation title."
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Automation prompt instructions."
+        },
+        "runAt": {
+          "type": "number",
+          "description": "Scheduled epoch timestamp in seconds."
+        },
+        "repeat": {
+          "type": "string",
+          "enum": ["none", "daily", "weekly", "monthly"],
+          "description": "Recurrence pattern."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "running", "completed", "failed", "cancelled", "paused"],
+          "description": "Current execution state."
+        },
+        "runCount": {
+          "type": "integer",
+          "description": "Number of completed runs."
+        },
+        "lastError": {
+          "type": "string",
+          "description": "Last error message if any."
+        },
+        "localCreated": {
+          "type": "number",
+          "description": "Original SQLite epoch seconds timestamp."
+        },
+        "localUpdated": {
+          "type": "number",
+          "description": "Original SQLite epoch seconds updated timestamp."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "sessionId", "title", "prompt", "runAt", "repeat", "status", "runCount", "lastError", "localCreated", "localUpdated", "createdAt", "updatedAt"]
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Active or revoked device session linked to the authenticated user's Google account.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Stable client-generated device identifier."
+        },
+        "deviceName": {
+          "type": "string",
+          "description": "Human-readable device label (brand + model)."
+        },
+        "manufacturer": {
+          "type": "string",
+          "description": "Device manufacturer name."
+        },
+        "model": {
+          "type": "string",
+          "description": "Device model identifier."
+        },
+        "androidVersion": {
+          "type": "string",
+          "description": "Android OS release version."
+        },
+        "appVersion": {
+          "type": "string",
+          "description": "NEMESIS application version name."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked"],
+          "description": "Current session state; revoked triggers sign-out on the target device."
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last seen server timestamp."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of first registration."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["userId", "deviceId", "deviceName", "manufacturer", "model", "androidVersion", "appVersion", "status", "lastActiveAt", "createdAt", "updatedAt"]
+    },
+    "ProviderConfig": {
+      "title": "ProviderConfig",
+      "description": "Owner-isolated AI provider configuration and API key backed up for cross-device restoration.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "providerId": {
+          "type": "string",
+          "description": "Original provider identifier (e.g. tokenharbor, engine_pref, custom:ab12cd34)."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["tokenharbor", "custom", "engine_pref"],
+          "description": "Provider record category."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the provider."
+        },
+        "baseUrl": {
+          "type": "string",
+          "description": "OpenAI-compatible base URL (empty for built-ins)."
+        },
+        "model": {
+          "type": "string",
+          "description": "Selected model identifier."
+        },
+        "apiKey": {
+          "type": "string",
+          "description": "Optional provider API key strictly isolated to the owner UID."
+        },
+        "temperature": {
+          "type": "number",
+          "description": "Sampling temperature (0 to 2)."
+        },
+        "maxTokens": {
+          "type": "integer",
+          "description": "Maximum output tokens."
+        },
+        "contextLength": {
+          "type": "integer",
+          "description": "Context window size."
+        },
+        "topP": {
+          "type": "number",
+          "description": "Nucleus sampling value (0 to 1)."
+        },
+        "toolsEnabled": {
+          "type": "boolean",
+          "description": "Whether tools and subagents are enabled."
+        },
+        "reasoningEffort": {
+          "type": "string",
+          "description": "Optional reasoning effort level."
+        },
+        "selectedEngine": {
+          "type": "string",
+          "description": "Active engine preference (only used for engine_pref)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["userId", "providerId", "kind", "name", "baseUrl", "model", "temperature", "maxTokens", "contextLength", "topP", "toolsEnabled", "reasoningEffort", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and preferences document strictly owned by userId."
+    },
+    "/users/{userId}/conversations/{sessionId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User-owned conversation records for cross-device backup and restore."
+    },
+    "/users/{userId}/conversations/{sessionId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Ordered messages belonging to a conversation owned by userId."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryItem" },
+      "description": "User-owned persistent memories."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ProjectItem" },
+      "description": "User-owned NEMESIS Code projects."
+    },
+    "/users/{userId}/automations/{automationId}": {
+      "schema": { "$ref": "#/entities/AutomationItem" },
+      "description": "User-owned scheduled automations."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceSession" },
+      "description": "Connected and revoked device sessions owned strictly by userId."
+    },
+    "/users/{userId}/providers/{providerId}": {
+      "schema": { "$ref": "#/entities/ProviderConfig" },
+      "description": "AI provider configurations and API keys strictly isolated to userId."
+    }
+  }
+}

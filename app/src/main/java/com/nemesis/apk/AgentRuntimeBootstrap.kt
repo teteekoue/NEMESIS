@@ -42,7 +42,7 @@ object AgentRuntimeBootstrap {
             if(forNemApi)module.callAttr("configure_endpoint",EmbeddedRuntime.port(),EmbeddedRuntime.token())
             return
         }
-        try { SshBridge.init(app);GoogleWorkspaceBridge.init(app);McpSecretBridge.init(app);AndroidComputerBridge.init(app) } catch (_:Throwable) {}
+        try { SshBridge.init(app);GoogleWorkspaceBridge.init(app);GitHubBridge.init(app);McpSecretBridge.init(app);AndroidComputerBridge.init(app) } catch (_:Throwable) {}
         val dns = try {
             val manager=app.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
             manager?.activeNetwork?.let{network->manager.getLinkProperties(network)?.dnsServers.orEmpty().mapNotNull{it.hostAddress?.substringBefore('%')}.joinToString(",")}.orEmpty()

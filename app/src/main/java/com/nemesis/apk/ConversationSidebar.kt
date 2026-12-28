@@ -280,8 +280,9 @@ internal class ConversationSidebar(
         val navGroup = col().apply { id = R.id.sidebar_quick }
         navGroup.addView(navItem("agent", "Agent", "agent"))
         navGroup.addView(navItem("code", "Code", "code"))
+        navGroup.addView(navItem("study", "Étude", "graduation"))
         navGroup.addView(navItem("projects", "Projets", "projects"))
-        navGroup.addView(navItem("files", "Fichiers", "files"))
+        navGroup.addView(navItem("files", "Artefacts", "layers"))
         top.addView(navGroup)
         addView(top)
 
@@ -350,12 +351,28 @@ internal class ConversationSidebar(
             contentDescription = "Paramètres de NEMESIS"
             setOnClickListener { hideIme(); go("settings") }
         }
-        profileRow.addView(ui.monogramBadge(context, ui.profileInitial(), ui.onClay, ui.clay, 36, 99), lp(36, 36))
+        val fbUser = NemesisAuthManager.currentUser()
+        // TEMP_LOCAL_TEST_AUTH: subtle local test badge
+        val isLocalTest = fbUser == null && context.getSharedPreferences("temp_local_test_auth", Context.MODE_PRIVATE).getBoolean("active", false)
+        val displayUser = ui.userName.ifBlank { fbUser?.displayName.orEmpty().ifBlank { if (isLocalTest) "Étudiant Local" else "NEMESIS" } }
+        val displaySub = ui.userRole.ifBlank { fbUser?.email.orEmpty().ifBlank { if (isLocalTest) "Mode test local" else if (ui.userName.isNotBlank()) "Compte cloud actif" else "Assistant IA" } }
+        val avatarInitial = displayUser.trim().firstOrNull()?.uppercaseChar()?.toString() ?: ui.profileInitial()
+        profileRow.addView(
+            ProfileAvatar.create(
+                context = context,
+                photoUrl = fbUser?.photoUrl?.toString(),
+                fallbackInitial = avatarInitial,
+                sizeDp = 36,
+                radiusDp = 99,
+                description = "Photo de profil de $displayUser"
+            ),
+            lp(36, 36)
+        )
         profileRow.addView(View(context), lp(10, 1))
         val profileTexts = col().apply {
-            addView(text(ui.userName.ifBlank { "NEMESIS" }, 14f, ui.ink, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+            addView(text(displayUser, 14f, ui.ink, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
             addView(gap(2))
-            addView(text(ui.userRole.ifBlank { if (ui.userName.isNotBlank()) "Personnaliser le profil" else "Assistant IA" }, 11.5f, ui.muted).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+            addView(text(displaySub, 11.5f, ui.muted).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
         }
         profileRow.addView(profileTexts, lp(0, -2, 1f))
         val settingsIcon = FrameLayout(context).apply {

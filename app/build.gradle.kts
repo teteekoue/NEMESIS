@@ -29,8 +29,8 @@ android {
     ndk {
       abiFilters += nemesisAbiFilters
     }
-    versionCode = 22
-    versionName = "0.1.0-beta.17.1"
+    versionCode = 23
+    versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -129,6 +129,13 @@ dependencies {
   implementation("io.noties.markwon:core:4.6.2")
   implementation("io.noties.markwon:ext-tables:4.6.2")
   implementation("com.google.android.gms:play-services-auth:21.3.0")
+  implementation(platform(libs.firebase.bom))
+  implementation(libs.firebase.firestore)
+  implementation(libs.firebase.auth)
+  implementation(libs.androidx.credentials)
+  implementation(libs.androidx.credentials.play.services)
+  implementation(libs.googleid)
+  implementation(libs.kotlinx.coroutines.android)
   testImplementation(libs.junit)
   testImplementation(libs.androidx.core)
   testImplementation(libs.robolectric)
