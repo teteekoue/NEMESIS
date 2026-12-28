@@ -91,8 +91,10 @@ class ProotDistro32BitInstrumentedTest {
         // ---- Alpine: fresh download + signed packages + user/sudo, in-process ----
         installAndSelect(agent, "alpine")
         val alpineLog = JSONObject(agent.callAttr("environment_install_log", "alpine").toString())
-        assertTrue("Alpine install log must contain the [verify] step",
-                   alpineLog.optString("log").contains("[verify]"))
+        // Beta.22+: required proofs are host-filesystem based ([verify-host]);
+        // accept the legacy combined [verify] label as well.
+        assertTrue("Alpine install log must contain the [verify-host] step",
+                   alpineLog.optString("log").let { it.contains("[verify-host]") || it.contains("[verify]") })
         assertBashOk(agent, """
             set -eu
             cat /etc/alpine-release
