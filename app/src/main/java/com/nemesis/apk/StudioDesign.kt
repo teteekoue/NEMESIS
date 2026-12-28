@@ -82,14 +82,12 @@ internal object StudioDesign {
     var mono: Typeface = Typeface.MONOSPACE
         private set
 
+    private fun prefs(context: Context, scope: String = AccountScope.currentScope(context)) =
+        context.applicationContext.getSharedPreferences(AccountScope.prefsName(PREFS, scope), Context.MODE_PRIVATE)
+
     fun init(context: Context) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        isDark = prefs.getBoolean(KEY_DARK, false)
-        serifResponses = prefs.getBoolean(KEY_SERIF_RESPONSES, true)
-        userName = prefs.getString(KEY_USER_NAME, "")?.trim().orEmpty()
-        userRole = prefs.getString(KEY_USER_ROLE, "")?.trim().orEmpty()
-        userBio = prefs.getString(KEY_USER_BIO, "")?.trim().orEmpty()
-        responseStyle = prefs.getString(KEY_USER_STYLE, "balanced")?.trim().orEmpty().ifBlank { "balanced" }
+        val scope = AccountScope.currentScope(context)
+        reloadForScope(context, scope)
         if (!loadedFonts) {
             loadedFonts = true
             val serifBase = try { Typeface.create("serif", Typeface.NORMAL) } catch (_: Throwable) { Typeface.SERIF }
@@ -102,6 +100,17 @@ internal object StudioDesign {
         }
     }
 
+    fun reloadForScope(context: Context, scope: String) {
+        AccountScope.migrateLegacyPrefsOnce(context, PREFS, scope)
+        val p = prefs(context, scope)
+        isDark = p.getBoolean(KEY_DARK, isDark)
+        serifResponses = p.getBoolean(KEY_SERIF_RESPONSES, true)
+        userName = p.getString(KEY_USER_NAME, "")?.trim().orEmpty()
+        userRole = p.getString(KEY_USER_ROLE, "")?.trim().orEmpty()
+        userBio = p.getString(KEY_USER_BIO, "")?.trim().orEmpty()
+        responseStyle = p.getString(KEY_USER_STYLE, "balanced")?.trim().orEmpty().ifBlank { "balanced" }
+    }
+
     private fun loadFont(context: Context, resId: Int, fallback: Typeface): Typeface {
         return try {
             context.resources.getFont(resId)
@@ -112,14 +121,12 @@ internal object StudioDesign {
 
     fun setDarkMode(context: Context, dark: Boolean) {
         isDark = dark
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_DARK, dark).apply()
+        prefs(context).edit().putBoolean(KEY_DARK, dark).apply()
     }
 
     fun setSerifResponses(context: Context, enabled: Boolean) {
         serifResponses = enabled
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_SERIF_RESPONSES, enabled).apply()
+        prefs(context).edit().putBoolean(KEY_SERIF_RESPONSES, enabled).apply()
     }
 
     fun saveProfile(context: Context, name: String, role: String, bio: String, style: String) {
@@ -127,7 +134,7 @@ internal object StudioDesign {
         userRole = role.trim().take(80)
         userBio = bio.trim().take(2000)
         responseStyle = style.trim().ifBlank { "balanced" }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        prefs(context)
             .edit()
             .putString(KEY_USER_NAME, userName)
             .putString(KEY_USER_ROLE, userRole)

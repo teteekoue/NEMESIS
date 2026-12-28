@@ -25,7 +25,14 @@ object GitHubBridge {
     }
 
     private fun ready(): Boolean = ::app.isInitialized
-    private fun prefs() = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private fun prefs() = app.getSharedPreferences(
+        AccountScope.prefsName(PREFS, AccountScope.currentScope(app)),
+        Context.MODE_PRIVATE
+    )
+    fun migrateForScope(scope: String) {
+        if (!ready()) return
+        AccountScope.migrateLegacyPrefsOnce(app, PREFS, scope)
+    }
 
     private fun aes(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

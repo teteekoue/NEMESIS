@@ -135,11 +135,36 @@ class MainActivity : Activity() {
     private var currentNotebookId: String? = null
     private var currentNotebookTab: String = "sources"
     private var pendingNotebookFileTarget: String? = null
-    // TEMP_LOCAL_TEST_AUTH: remove before final release
-    private fun isLocalTestAuth(): Boolean = getSharedPreferences("temp_local_test_auth", MODE_PRIVATE).getBoolean("active", false)
-    private fun setLocalTestAuth(active: Boolean) {
-        getSharedPreferences("temp_local_test_auth", MODE_PRIVATE).edit().putBoolean("active", active).apply()
+    private fun applyAccountScope(scope: String) {
+        val clean = AccountScope.setActiveScope(this, scope)
+        StudioJobManager.resetForScope()
+        StudioDesign.reloadForScope(this, clean)
+        InferenceStore.migrateForScope(this, clean)
+        try { GoogleWorkspaceBridge.migrateForScope(clean) } catch (_: Throwable) {}
+        try { GitHubBridge.migrateForScope(clean) } catch (_: Throwable) {}
+        if (pythonReady) {
+            try { py.callAttr("switch_account_scope", clean) } catch (_: Throwable) {}
+        }
+        drafts.clear()
+        attachments.clear()
+        pendingDraftConnectors.clear()
+        sidebarPositions.clear()
+        historyVisible.clear()
+        currentSession = null
+        currentProjectId = null
+        currentNotebookId = null
+        currentNotebookTab = "sources"
+        restoredPosition = null
+        lastSyncSummary = ""
+        connectedDevices = emptyList()
+        connectedDevicesCount = 0
+        tokenHarborAutoConnectAttempted = false
+        tokenHarborAutoConnecting = false
+        markdown = buildMarkdown()
     }
+
+    private fun isLocalModeActive(): Boolean =
+        NemesisAuthManager.currentUser() == null && AccountScope.isLocalMode(this)
     private val py get() = Python.getInstance().getModule("mobile_agent")
     private fun dp(v: Int) = (v * resources.displayMetrics.density + .5f).toInt()
     private fun isWideLayout() = resources.configuration.screenWidthDp >= 840
@@ -472,6 +497,8 @@ class MainActivity : Activity() {
                             showAuthScreen()
                             return@signInWithGoogle
                         }
+                        AccountScope.setAuthMode(this, AccountScope.MODE_GOOGLE)
+                        applyAccountScope(AccountScope.scopeForUser(user.uid))
                         if (StudioDesign.userName.isBlank() && !user.displayName.isNullOrBlank()) {
                             StudioDesign.saveProfile(this, user.displayName.orEmpty(), StudioDesign.userRole, StudioDesign.userBio, StudioDesign.responseStyle)
                         }
@@ -486,7 +513,7 @@ class MainActivity : Activity() {
                     },
                     onAuthCancelled = {
                         authLoading = false
-                        authError = "Connexion Google annulée. Choisissez un compte pour continuer."
+                        authError = "Connexion Google annulée. Choisissez une option pour continuer."
                         showAuthScreen()
                     }
                 )
@@ -496,15 +523,15 @@ class MainActivity : Activity() {
                 markdown = buildMarkdown()
                 showAuthScreen()
             },
-            // TEMP_LOCAL_TEST_AUTH: remove before final release
-            onLocalTestClick = {
+            onLocalModeClick = {
                 authLoading = false
                 authError = null
-                setLocalTestAuth(true)
+                AccountScope.setAuthMode(this, AccountScope.MODE_LOCAL)
+                applyAccountScope(AccountScope.SCOPE_LOCAL)
                 if (StudioDesign.userName.isBlank()) {
-                    StudioDesign.saveProfile(this, "Étudiant Local", "Mode test local", "", StudioDesign.responseStyle)
+                    StudioDesign.saveProfile(this, "Utilisateur Local", "", "", StudioDesign.responseStyle)
                 }
-                toast("Mode test local activé (sans compte Google)")
+                toast("Mode local activé — données conservées uniquement sur cet appareil")
                 enterAppAfterAuth(pendingLaunchState)
                 pendingLaunchState = null
             }
@@ -592,9 +619,10 @@ class MainActivity : Activity() {
     }
 
     private fun registerDeviceAndWatch() {
-        if (NemesisAuthManager.currentUser() == null) return
+        if (AccountScope.isLocalMode(this) || NemesisAuthManager.currentUser() == null) return
         stopDeviceWatchers()
         val appCtx = applicationContext
+        val watchUid = NemesisAuthManager.currentUser()?.uid ?: return
         deviceWatchJob = authScope.launch {
             withContext(Dispatchers.IO) {
                 cloudRepo.registerOrTouchCurrentDevice(appCtx)
@@ -603,14 +631,13 @@ class MainActivity : Activity() {
             }
             try {
                 cloudRepo.observeCurrentDevice(appCtx).collect { session ->
-                    if (isFinishing || isDestroyed) return@collect
+                    if (isFinishing || isDestroyed || NemesisAuthManager.currentUser()?.uid != watchUid) return@collect
                     if (session?.status == "revoked" && deviceWasConfirmedActive) {
                         stopDeviceWatchers()
                         toast("Cet appareil a été déconnecté depuis un autre appareil.")
                         NemesisAuthManager.signOut(credentialManager, authScope) {
-                            lastSyncSummary = ""
-                            connectedDevices = emptyList()
-                            connectedDevicesCount = 0
+                            AccountScope.setAuthMode(this@MainActivity, AccountScope.MODE_NONE)
+                            applyAccountScope(AccountScope.SCOPE_LOCAL)
                             if (!isFinishing && !isDestroyed) showAuthScreen()
                         }
                     } else if (session?.status == "active") {
@@ -647,11 +674,9 @@ class MainActivity : Activity() {
             toast("Attendez la fin de la tâche en cours.")
             return
         }
-        if (NemesisAuthManager.currentUser() == null && isLocalTestAuth()) {
-            setLocalTestAuth(false)
-            lastSyncSummary = ""
-            connectedDevices = emptyList()
-            connectedDevicesCount = 0
+        if (isLocalModeActive()) {
+            AccountScope.setAuthMode(this, AccountScope.MODE_NONE)
+            applyAccountScope(AccountScope.SCOPE_LOCAL)
             showAuthScreen()
             return
         }
@@ -664,17 +689,16 @@ class MainActivity : Activity() {
                 }
             }
             NemesisAuthManager.signOut(credentialManager, authScope) {
-                setLocalTestAuth(false)
-                lastSyncSummary = ""
-                connectedDevices = emptyList()
-                connectedDevicesCount = 0
+                AccountScope.setAuthMode(this@MainActivity, AccountScope.MODE_NONE)
+                applyAccountScope(AccountScope.SCOPE_LOCAL)
                 if (!isFinishing && !isDestroyed) showAuthScreen()
             }
         }
     }
 
     private fun syncProfileToCloud() {
-        if (NemesisAuthManager.currentUser() == null || !pythonReady) return
+        val uid = NemesisAuthManager.currentUser()?.uid ?: return
+        if (AccountScope.isLocalMode(this) || !pythonReady) return
         val prefs = try { JSONObject(py.callAttr("get_preferences").toString()) } catch (_: Exception) { JSONObject() }
         val customInstructions = prefs.optString("custom_instructions", "")
         val memoryEnabled = prefs.optBoolean("memory_enabled", true)
@@ -688,10 +712,11 @@ class MainActivity : Activity() {
                     darkMode = StudioDesign.isDark,
                     serifResponses = StudioDesign.serifResponses,
                     memoryEnabled = memoryEnabled,
-                    customInstructions = customInstructions
+                    customInstructions = customInstructions,
+                    expectedUid = uid
                 )
             }
-            if (res.isSuccess) {
+            if (res.isSuccess && NemesisAuthManager.currentUser()?.uid == uid) {
                 val timeStr = android.text.format.DateFormat.format("HH:mm", System.currentTimeMillis())
                 lastSyncSummary = "Synchronisé à $timeStr"
             }
@@ -699,7 +724,8 @@ class MainActivity : Activity() {
     }
 
     private fun syncBackupAllToCloud() {
-        if (NemesisAuthManager.currentUser() == null || !pythonReady || syncBusy) return
+        val uid = NemesisAuthManager.currentUser()?.uid ?: return
+        if (AccountScope.isLocalMode(this) || !pythonReady || syncBusy) return
         syncBusy = true
         toast("Sauvegarde cloud en cours…")
         if (screen == "settings") showSettings()
@@ -707,9 +733,10 @@ class MainActivity : Activity() {
         authScope.launch {
             val res = withContext(Dispatchers.IO) {
                 val bundle = try { py.callAttr("cloud_export_bundle").toString() } catch (e: Exception) { return@withContext Result.failure<CloudBackupSummary>(e) }
-                cloudRepo.backupAllFromLocal(this@MainActivity, bundle)
+                cloudRepo.backupAllFromLocal(this@MainActivity, bundle, expectedUid = uid)
             }
             syncBusy = false
+            if (NemesisAuthManager.currentUser()?.uid != uid) return@launch
             res.onSuccess { s ->
                 val timeStr = android.text.format.DateFormat.format("HH:mm", System.currentTimeMillis())
                 val provNote = if (s.providersCount > 0) " · ${s.providersCount} clé(s) API" else ""
@@ -726,20 +753,24 @@ class MainActivity : Activity() {
     }
 
     private fun syncRestoreFromCloud(silent: Boolean) {
-        if (NemesisAuthManager.currentUser() == null || !pythonReady || syncBusy) return
+        val uid = NemesisAuthManager.currentUser()?.uid ?: return
+        if (AccountScope.isLocalMode(this) || !pythonReady || syncBusy) return
         syncBusy = true
         if (!silent) toast("Restauration depuis le cloud…")
         if (!silent && screen == "settings") showSettings()
         authScope.launch {
             val res = withContext(Dispatchers.IO) {
-                val fetched = cloudRepo.fetchRestoreBundle(this@MainActivity)
+                val fetched = cloudRepo.fetchRestoreBundle(this@MainActivity, expectedUid = uid)
                 if (fetched.isFailure) return@withContext Result.failure<Triple<CloudRestoreSummary, JSONObject, Int>>(fetched.exceptionOrNull()!!)
+                if (NemesisAuthManager.currentUser()?.uid != uid) {
+                    return@withContext Result.failure<Triple<CloudRestoreSummary, JSONObject, Int>>(kotlinx.coroutines.CancellationException("Compte modifié"))
+                }
                 val summary = fetched.getOrThrow()
                 val importRaw = py.callAttr("cloud_import_bundle", summary.payloadJson).toString()
                 var restoredProviders = 0
                 try {
-                    val provFetch = cloudRepo.fetchProvidersFromCloud()
-                    if (provFetch.isSuccess) {
+                    val provFetch = cloudRepo.fetchProvidersFromCloud(expectedUid = uid)
+                    if (provFetch.isSuccess && NemesisAuthManager.currentUser()?.uid == uid) {
                         restoredProviders = InferenceStore.importFromCloud(this@MainActivity, provFetch.getOrThrow())
                     }
                 } catch (_: Throwable) {
@@ -748,6 +779,7 @@ class MainActivity : Activity() {
                 Result.success(Triple(summary, JSONObject(importRaw), restoredProviders))
             }
             syncBusy = false
+            if (NemesisAuthManager.currentUser()?.uid != uid) return@launch
             res.onSuccess { (summary, imported, restoredProviders) ->
                 val addedSessions = imported.optInt("restored_sessions", 0)
                 val addedMessages = imported.optInt("restored_messages", 0)
@@ -768,7 +800,7 @@ class MainActivity : Activity() {
                 } else if (!silent) {
                     toast(if (summary.sessionsCount == 0 && summary.memoriesCount == 0) "Aucune sauvegarde cloud trouvée pour ce compte." else "Vos données sont déjà à jour.")
                 }
-                if (summary.sessionsCount == 0 && summary.memoriesCount == 0 && silent) {
+                if (!summary.profileRestored && summary.sessionsCount == 0 && summary.memoriesCount == 0 && silent) {
                     syncProfileToCloud()
                 }
             }.onFailure { err ->
@@ -782,19 +814,20 @@ class MainActivity : Activity() {
     }
 
     private fun deleteSessionFromCloud(sessionId: String) {
-        if (NemesisAuthManager.currentUser() == null) return
+        if (AccountScope.isLocalMode(this) || NemesisAuthManager.currentUser() == null) return
         authScope.launch {
             withContext(Dispatchers.IO) { cloudRepo.deleteConversation(sessionId) }
         }
     }
 
     private fun launchInitialScreen(saved: Bundle?) {
-        // TEMP_LOCAL_TEST_AUTH: allow entering app directly during local testing without Google Sign-In
-        if (NemesisAuthManager.currentUser() == null && isLocalTestAuth()) {
+        val currentUser = NemesisAuthManager.currentUser()
+        if (currentUser == null && AccountScope.isLocalMode(this)) {
+            applyAccountScope(AccountScope.SCOPE_LOCAL)
             enterAppAfterAuth(saved)
             return
         }
-        if (NemesisAuthManager.currentUser() == null) {
+        if (currentUser == null) {
             showAuthScreen(saved)
             if (!autoSignInAttempted) {
                 autoSignInAttempted = true
@@ -804,16 +837,21 @@ class MainActivity : Activity() {
                     scope = authScope,
                     onAuthSuccess = {
                         if (!isFinishing && !isDestroyed && screen == "auth") {
+                            val u = NemesisAuthManager.currentUser() ?: return@attemptAutoSignIn
+                            AccountScope.setAuthMode(this, AccountScope.MODE_GOOGLE)
+                            applyAccountScope(AccountScope.scopeForUser(u.uid))
                             enterAppAfterAuth(pendingLaunchState)
                             pendingLaunchState = null
                             syncRestoreFromCloud(silent = true)
                         }
                     },
-                    onUnauthenticated = { /* Stay on AuthScreenView with interactive Google button */ }
+                    onUnauthenticated = { /* Stay on AuthScreenView with Google & Local options */ }
                 )
             }
             return
         }
+        AccountScope.setAuthMode(this, AccountScope.MODE_GOOGLE)
+        applyAccountScope(AccountScope.scopeForUser(currentUser.uid))
         enterAppAfterAuth(saved)
         syncRestoreFromCloud(silent = true)
     }
@@ -2267,15 +2305,19 @@ class MainActivity : Activity() {
         fun activeAtToken(): Pair<Int, String>? {
             val txt = input.text?.toString().orEmpty()
             val cur = input.selectionStart.coerceIn(0, txt.length)
-            val firstNonSpace = txt.indexOfFirst { !it.isWhitespace() }
-            if (firstNonSpace < 0 || txt[firstNonSpace] != '@') return null
-            if (cur <= firstNonSpace) return null
-            var endOfToken = firstNonSpace + 1
+            if (cur == 0) return null
+            var start = cur - 1
+            while (start >= 0 && !txt[start].isWhitespace()) start--
+            val tokenStart = start + 1
+            if (tokenStart >= txt.length || txt[tokenStart] != '@') return null
+            // Allow '@' at start of message or preceded by whitespace
+            if (tokenStart > 0 && !txt[tokenStart - 1].isWhitespace()) return null
+            var endOfToken = tokenStart + 1
             while (endOfToken < txt.length && !txt[endOfToken].isWhitespace()) endOfToken++
             if (cur > endOfToken) return null
-            val query = txt.substring(firstNonSpace + 1, cur)
+            val query = txt.substring(tokenStart + 1, cur)
             if (query.length > 32) return null
-            return firstNonSpace to query
+            return tokenStart to query
         }
         fun hideMentionPanel() {
             mentionPanel.visibility = View.GONE
@@ -2288,21 +2330,22 @@ class MainActivity : Activity() {
             val q = rawQuery.lowercase()
             data class MentionItem(val handle: String, val title: String, val sub: String, val logo: String, val connectorKey: String?)
             val items = mutableListOf<MentionItem>()
+            // Detect Google Workspace & GitHub directly in Kotlin first (instant & reliable), with Python fallback.
+            val gConfiguredNative = try { GoogleWorkspaceBridge.configured() } catch (_: Throwable) { false }
+            val gAccountNative = if (gConfiguredNative) try { GoogleWorkspaceBridge.email() } catch (_: Throwable) { "" } else ""
+            val gPyStatus = if (!gConfiguredNative && pythonReady) try { JSONObject(py.callAttr("connector_status", "google_workspace").toString()) } catch (_: Throwable) { null } else null
+            if (gConfiguredNative || gPyStatus?.optBoolean("configured") == true) {
+                val acct = gAccountNative.ifBlank { gPyStatus?.optString("account").orEmpty() }.ifBlank { "Gmail, Drive, Docs, Agenda" }
+                items.add(MentionItem("google", "Google Workspace", acct, "google_workspace", "google_workspace"))
+            }
+            val ghConfiguredNative = try { GitHubBridge.configured() } catch (_: Throwable) { false }
+            val ghAccountNative = if (ghConfiguredNative) try { GitHubBridge.login() } catch (_: Throwable) { "" } else ""
+            val ghPyStatus = if (!ghConfiguredNative && pythonReady) try { JSONObject(py.callAttr("connector_status", "github").toString()) } catch (_: Throwable) { null } else null
+            if (ghConfiguredNative || ghPyStatus?.optBoolean("configured") == true) {
+                val acct = ghAccountNative.ifBlank { ghPyStatus?.optString("account").orEmpty() }.ifBlank { "Dépôts, issues, code" }
+                items.add(MentionItem("github", "GitHub", acct, "github", "github"))
+            }
             if (pythonReady) {
-                try {
-                    val g = JSONObject(py.callAttr("connector_status", "google_workspace").toString())
-                    if (g.optBoolean("configured")) {
-                        val acct = g.optString("account").ifBlank { "Gmail, Drive, Docs, Agenda" }
-                        items.add(MentionItem("google", "Google Workspace", acct, "google_workspace", "google_workspace"))
-                    }
-                } catch (_: Throwable) {}
-                try {
-                    val gh = JSONObject(py.callAttr("connector_status", "github").toString())
-                    if (gh.optBoolean("configured")) {
-                        val acct = gh.optString("account").ifBlank { "Dépôts, issues, code" }
-                        items.add(MentionItem("github", "GitHub", acct, "github", "github"))
-                    }
-                } catch (_: Throwable) {}
                 try {
                     val mcps = JSONArray(py.callAttr("mcp_servers").toString())
                     for (i in 0 until mcps.length()) {
@@ -2344,7 +2387,7 @@ class MainActivity : Activity() {
                         addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(10), 1))
                         addView(column().apply {
                             addView(label(item.title, 14f, strong, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
-                            addView(label(item.sub, 11.5f, muted).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                            addView(label("Connecté · ${item.sub}", 11.5f, success).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
                         }, LinearLayout.LayoutParams(0, -2, 1f))
                         addView(StudioDesign.badge(this@MainActivity, "@${item.handle}", primary, pale))
                         setOnClickListener {
@@ -2374,11 +2417,14 @@ class MainActivity : Activity() {
             mentionPanel.visibility = View.VISIBLE
             mentionScroll.visibility = View.VISIBLE
             val maxH = dp(220)
-            mentionScroll.post {
-                val h = mentionPanel.measuredHeight
-                mentionScroll.layoutParams = (mentionScroll.layoutParams as LinearLayout.LayoutParams).apply {
-                    height = if (h > maxH) maxH else -2
-                }
+            val widthSpec = View.MeasureSpec.makeMeasureSpec(
+                (compose.width - dp(28)).coerceAtLeast(dp(240)),
+                View.MeasureSpec.EXACTLY
+            )
+            mentionPanel.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            val h = mentionPanel.measuredHeight
+            mentionScroll.layoutParams = (mentionScroll.layoutParams as LinearLayout.LayoutParams).apply {
+                height = if (h > maxH) maxH else -2
             }
         }
         fillPrompt = { text ->
@@ -2463,12 +2509,17 @@ class MainActivity : Activity() {
                     toActivate.addAll(pendingDraftConnectors)
                     pendingDraftConnectors.clear()
                     val lower = text.lowercase()
-                    if (Regex("^\\s*@google(_workspace)?\\b").containsMatchIn(lower)) toActivate.add("google_workspace")
-                    if (Regex("^\\s*@github\\b").containsMatchIn(lower)) toActivate.add("github")
+                    if (Regex("(^|\\s)@google(_workspace)?\\b").containsMatchIn(lower)) toActivate.add("google_workspace")
+                    if (Regex("(^|\\s)@github\\b").containsMatchIn(lower)) toActivate.add("github")
                     for (ck in toActivate) {
                         try {
-                            val st = JSONObject(py.callAttr("connector_status", ck).toString())
-                            if (st.optBoolean("configured")) {
+                            val nativeOk = when (ck) {
+                                "google_workspace" -> GoogleWorkspaceBridge.configured()
+                                "github" -> GitHubBridge.configured()
+                                else -> false
+                            }
+                            val stOk = nativeOk || JSONObject(py.callAttr("connector_status", ck).toString()).optBoolean("configured")
+                            if (stOk) {
                                 py.callAttr("connector_set_active", target, ck, true)
                             }
                         } catch (_: Throwable) {}
@@ -2533,9 +2584,14 @@ class MainActivity : Activity() {
         row.addView(box,LinearLayout.LayoutParams(dp(54),dp(54)))
         val text=column().apply { setPadding(dp(10),0,dp(4),0)
             addView(label(name,13f,strong,true).apply { maxLines=2; ellipsize=android.text.TextUtils.TruncateAt.END })
-            val size=item.optLong("size",if(safe) file!!.length() else 0)
-            val info=if(!safe) "Fichier indisponible" else if(size>=1024*1024) String.format(java.util.Locale.FRANCE,"%.1f Mo",size/1048576.0) else "${maxOf(1,size/1024)} Ko"
-            addView(label(info,11f,muted))
+            val size = item.optLong("size", if (safe) file!!.length() else 0)
+            val sizeTxt = if (size >= 1024 * 1024) String.format(java.util.Locale.FRANCE, "%.1f Mo", size / 1048576.0) else "${maxOf(1, size / 1024)} Ko"
+            val info = when {
+                safe -> sizeTxt
+                remove == null && (item.optBoolean("ephemeral_tmp", false) || size > 0L) -> "$sizeTxt · Transmis via tmp/"
+                else -> "Fichier indisponible"
+            }
+            addView(label(info, 11f, muted))
         }
         row.addView(text,LinearLayout.LayoutParams(0,-2,1f))
         if(remove!=null) row.addView(action("×",Color.TRANSPARENT,muted) { remove() }.apply { contentDescription="Retirer $name" },LinearLayout.LayoutParams(dp(40),dp(40)))
@@ -2577,8 +2633,7 @@ class MainActivity : Activity() {
             body.addView(sheetRow(
                 "Ajouter un fichier",
                 if ((attachments[id]?.size ?: 0) >= 4) "Maximum 4 fichiers par message"
-                else if (harbor) "Images, PDF, audio ou texte · 8 Mio cumulés"
-                else "PDF, images, Word, Excel ou texte",
+                else "Tous formats · transmis temporairement via tmp/",
                 "upload"
             ) {
                 dialog.dismiss()
@@ -2588,7 +2643,7 @@ class MainActivity : Activity() {
                 try { startActivityForResult(intent, 302) } catch (_: Exception) { toast("Sélecteur de fichiers indisponible.") }
             })
             body.addView(gap(10))
-            if (!harbor && mode in listOf("work", "code")) {
+            if (mode in listOf("work", "code")) {
                 fun addNativeConnectorToggle(
                     connectorKey: String,
                     title: String,
@@ -3503,8 +3558,14 @@ class MainActivity : Activity() {
     private fun showGroup(p:Place,title:String){
         if(volumeId()!=p.env){toast("L’environnement a changé. Rouvrez Artefacts.");return}
         sheet(title,envTitle(p.env)+" · Espace de travail"){body,dialog->
-            if(p.env!="none" && p.kind!="Recovered"){body.addView(action("Importer ici",pale,primary){dialog.dismiss();chooseImport(p)});body.addView(gap(7))}
-            if(p.env!="none" && p.kind in listOf("session","Terminal")){body.addView(action("Ouvrir le terminal",Color.TRANSPARENT,primary){dialog.dismiss();showExecutionTerminal(p.env.substringBefore(':'),if(p.kind=="session")p.key else null)});body.addView(gap(5))}
+            if(p.env!="none" && p.kind!="Recovered"){
+                body.addView(action("Importer un fichier",primary,StudioDesign.onClay){dialog.dismiss();chooseImport(p)})
+                body.addView(gap(8))
+            } else if(p.env=="none"){
+                body.addView(action("Configurer l’environnement pour importer",pale,primary){dialog.dismiss();showExecutionEnvironments()})
+                body.addView(gap(8))
+            }
+            if(p.env!="none" && p.kind in listOf("session","Terminal")){body.addView(action("Ouvrir le terminal",surfaceWarm,strong){dialog.dismiss();showExecutionTerminal(p.env.substringBefore(':'),if(p.kind=="session")p.key else null)});body.addView(gap(8))}
             val files=column();body.addView(files);files.addView(label("Lecture des fichiers…",14f,muted))
             Thread{try{val rows=JSONArray(py.callAttr("library_files",p.kind,p.key,p.env).toString());runOnUiThread{if(!dialog.isShowing)return@runOnUiThread;files.removeAllViews();for(i in 0 until rows.length()){val obj=rows.getJSONObject(i);val n=obj.getString("name");files.addView(itemRow("file",n,sizeLabel(obj.optLong("size"))){dialog.dismiss();openLibraryFile(p,n)});files.addView(gap(5))};if(rows.length()==0)files.addView(label("Ce dossier est vide.",14f,muted));if(rows.length()==200)files.addView(label("Affichage limité aux 200 premiers fichiers.",12f,muted))}}catch(e:Exception){runOnUiThread{if(dialog.isShowing){files.removeAllViews();files.addView(label(e.message?:"Lecture impossible",14f,danger))}}}}.start()
         }
@@ -3947,9 +4008,8 @@ class MainActivity : Activity() {
                                 try { cloudRepo.revokeAllDevices(this@MainActivity, exceptCurrent = false) } catch (_: Throwable) {}
                             }
                             NemesisAuthManager.signOut(credentialManager, authScope) {
-                                lastSyncSummary = ""
-                                connectedDevices = emptyList()
-                                connectedDevicesCount = 0
+                                AccountScope.setAuthMode(this@MainActivity, AccountScope.MODE_NONE)
+                                applyAccountScope(AccountScope.SCOPE_LOCAL)
                                 if (!isFinishing && !isDestroyed) showAuthScreen()
                             }
                         }
@@ -4006,23 +4066,23 @@ class MainActivity : Activity() {
             addView(label(displaySub, 12.5f, muted).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         }
         profile.addView(pText, LinearLayout.LayoutParams(0, -2, 1f))
-        val localTest = firebaseUser == null && isLocalTestAuth()
+        val localMode = isLocalModeActive()
         profile.addView(
             StudioDesign.badge(
                 this,
                 when {
                     firebaseUser != null -> "CLOUD"
-                    localTest -> "TEST LOCAL"
+                    localMode -> "LOCAL"
                     else -> "HORS LIGNE"
                 },
                 when {
                     firebaseUser != null -> success
-                    localTest -> primary
+                    localMode -> primary
                     else -> muted
                 },
                 when {
                     firebaseUser != null -> successTint
-                    localTest -> pale
+                    localMode -> pale
                     else -> surfaceWarm
                 }
             )
@@ -4116,52 +4176,76 @@ class MainActivity : Activity() {
         when (category) {
             "account" -> {
                 val firebaseUser = NemesisAuthManager.currentUser()
-                val localTest = firebaseUser == null && isLocalTestAuth()
-                val syncSub = if (localTest) "Désactivée en mode test local" else lastSyncSummary.ifBlank { if (syncBusy) "Synchronisation en cours…" else "Discussions, projets, mémoire et clés API synchronisés" }
-                settingsSection(body, if (localTest) "MODE TEST LOCAL TEMPORAIRE" else "COMPTE GOOGLE") { g ->
-                    val acctTitle = firebaseUser?.displayName?.takeIf { it.isNotBlank() } ?: StudioDesign.userName.ifBlank { if (localTest) "Étudiant Local" else "Compte Google" }
-                    val acctSub = firebaseUser?.email.orEmpty().ifBlank { if (localTest) "Aucune synchronisation Firestore (temporaire)" else "Compte synchronisé" }
-                    settingsRow(
-                        g, "shield", acctTitle, acctSub,
-                        badgeText = when {
-                            firebaseUser != null -> "ACTIF"
-                            localTest -> "TEST LOCAL"
-                            else -> "HORS LIGNE"
-                        },
-                        badgeActive = firebaseUser != null || localTest
-                    )
-                    settingsRow(
-                        g, "layers", "Appareils connectés",
-                        if (connectedDevicesCount > 0) "$connectedDevicesCount appareil${if (connectedDevicesCount > 1) "s" else ""} actif${if (connectedDevicesCount > 1) "s" else ""} · gérer ou déconnecter"
-                        else "Voir les sessions liées à votre compte Google",
-                        badgeText = if (connectedDevicesCount > 0) "$connectedDevicesCount" else null,
-                        badgeActive = connectedDevicesCount > 0,
-                        addDivider = true
-                    ) {
-                        devicesLoading = true
-                        showConnectedDevices()
-                        authScope.launch {
-                            val r = withContext(Dispatchers.IO) { cloudRepo.fetchDevices() }
-                            devicesLoading = false
-                            r.onSuccess {
-                                connectedDevices = it
-                                connectedDevicesCount = it.count { d -> d.status == "active" }
-                            }
-                            if (!isFinishing && !isDestroyed && screen == "devices") showConnectedDevices()
+                val localMode = firebaseUser == null && AccountScope.isLocalMode(this)
+                if (localMode) {
+                    settingsSection(body, "MODE LOCAL") { g ->
+                        val acctTitle = StudioDesign.userName.ifBlank { "Utilisateur Local" }
+                        settingsRow(
+                            g, "phone", acctTitle,
+                            "Données enregistrées uniquement sur cet appareil, isolées de tout compte Google.",
+                            badgeText = "LOCAL",
+                            badgeActive = true
+                        )
+                    }
+                    settingsSection(body, "PASSER AU CLOUD") { g ->
+                        settingsRow(
+                            g, "shield", "Se connecter avec Google",
+                            "Ouvrir un espace Google séparé avec synchronisation multi-appareils"
+                        ) {
+                            performSignOut(revokeRemoteDevice = false)
                         }
                     }
-                }
-                settingsSection(body, "SYNCHRONISATION CLOUD") { g ->
-                    settingsRow(g, "upload", "Synchroniser maintenant", syncSub) {
-                        syncBackupAllToCloud()
+                    settingsSection(body, "SESSION") { g ->
+                        settingsRow(
+                            g, "left", "Revenir à l’écran de connexion",
+                            "Changer de mode ou de compte sans perdre vos données locales"
+                        ) {
+                            performSignOut(revokeRemoteDevice = false)
+                        }
                     }
-                    settingsRow(g, "download", "Restaurer depuis le cloud", "Récupérer discussions, projets, mémoire et clés API", addDivider = true) {
-                        syncRestoreFromCloud(silent = false)
+                } else {
+                    val syncSub = lastSyncSummary.ifBlank { if (syncBusy) "Synchronisation en cours…" else "Discussions, projets, mémoire et clés API synchronisés" }
+                    settingsSection(body, "COMPTE GOOGLE") { g ->
+                        val acctTitle = firebaseUser?.displayName?.takeIf { it.isNotBlank() } ?: StudioDesign.userName.ifBlank { "Compte Google" }
+                        val acctSub = firebaseUser?.email.orEmpty().ifBlank { "Compte synchronisé" }
+                        settingsRow(
+                            g, "shield", acctTitle, acctSub,
+                            badgeText = if (firebaseUser != null) "ACTIF" else "HORS LIGNE",
+                            badgeActive = firebaseUser != null
+                        )
+                        settingsRow(
+                            g, "layers", "Appareils connectés",
+                            if (connectedDevicesCount > 0) "$connectedDevicesCount appareil${if (connectedDevicesCount > 1) "s" else ""} actif${if (connectedDevicesCount > 1) "s" else ""} · gérer ou déconnecter"
+                            else "Voir les sessions liées à votre compte Google",
+                            badgeText = if (connectedDevicesCount > 0) "$connectedDevicesCount" else null,
+                            badgeActive = connectedDevicesCount > 0,
+                            addDivider = true
+                        ) {
+                            devicesLoading = true
+                            showConnectedDevices()
+                            authScope.launch {
+                                val r = withContext(Dispatchers.IO) { cloudRepo.fetchDevices() }
+                                devicesLoading = false
+                                r.onSuccess {
+                                    connectedDevices = it
+                                    connectedDevicesCount = it.count { d -> d.status == "active" }
+                                }
+                                if (!isFinishing && !isDestroyed && screen == "devices") showConnectedDevices()
+                            }
+                        }
                     }
-                }
-                settingsSection(body, "SESSION") { g ->
-                    settingsRow(g, "alert", "Se déconnecter", "Fermer cette session et revenir à la connexion Google") {
-                        performSignOut(revokeRemoteDevice = true)
+                    settingsSection(body, "SYNCHRONISATION CLOUD") { g ->
+                        settingsRow(g, "upload", "Synchroniser maintenant", syncSub) {
+                            syncBackupAllToCloud()
+                        }
+                        settingsRow(g, "download", "Restaurer depuis le cloud", "Récupérer discussions, projets, mémoire et clés API", addDivider = true) {
+                            syncRestoreFromCloud(silent = false)
+                        }
+                    }
+                    settingsSection(body, "SESSION") { g ->
+                        settingsRow(g, "alert", "Se déconnecter", "Fermer cette session et revenir à l’écran de connexion") {
+                            performSignOut(revokeRemoteDevice = true)
+                        }
                     }
                 }
             }
@@ -5158,6 +5242,7 @@ class MainActivity : Activity() {
     private fun downloadStudioArtifact(artifact: JSONObject) {
         val kind = artifact.optString("kind")
         if (kind == "audio_overview") toast("Préparation du fichier audio…")
+        else if (kind == "video_explainer") toast("Préparation de la vidéo MP4…")
         else toast("Préparation du téléchargement…")
         val appCtx = applicationContext
         Thread {
@@ -5374,7 +5459,7 @@ class MainActivity : Activity() {
     }
 
     private fun notebookStudioOptionsSheet(type: StudyNotebookView.StudioType, onStart: (prompt: String, count: Int) -> Unit) {
-        sheet(type.title, "${type.subtitle}. Des sous-agents vont lire tes sources actives puis créer cet artefact.") { body, dialog ->
+        sheet(type.title, "${type.subtitle}. Généré directement à partir de tes sources actives.") { body, dialog ->
             val promptIn = formField("Consigne personnalisée (optionnel, ex. : niveau débutant, insister sur les formules…)", multiline = true)
             var count = if (type.key == "quiz") 8 else 12
             body.addView(promptIn); body.addView(gap(10))
@@ -5400,7 +5485,7 @@ class MainActivity : Activity() {
                 body.addView(countRow)
                 body.addView(gap(12))
             }
-            body.addView(action("Lancer les sous-agents →", primary, StudioDesign.onClay) {
+            body.addView(action("Générer →", primary, StudioDesign.onClay) {
                 val p = promptIn.text?.toString()?.trim().orEmpty()
                 dialog.dismiss()
                 onStart(p, count)

@@ -53,10 +53,18 @@ internal class StudyTtsPlayer(
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
+                            handleError(utteranceId)
+                        }
+
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            handleError(utteranceId)
+                        }
+
+                        private fun handleError(utteranceId: String?) {
                             isPlaying = false
                             main.post {
                                 onStateChanged(false, utteranceId)
-                                onError("Synthèse vocale indisponible sur cet appareil.")
+                                this@StudyTtsPlayer.onError("Synthèse vocale indisponible sur cet appareil.")
                             }
                         }
                     })

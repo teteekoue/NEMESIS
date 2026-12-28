@@ -181,7 +181,11 @@ def make_payload(rows, pending, opts, root, system=SYSTEM, tools=()):
         parts = []; notes = []
         for att in row.get('attachments', []) if role == 'user' else []:
             if not isinstance(att, dict): raise HarborError('Pièce jointe invalide.')
-            name = safe_name(att.get('name')); mime = str(att.get('mime') or '').lower(); typ = MIME.get(mime)
+            name = safe_name(att.get('name'))
+            if att.get('ephemeral_tmp') and not current:
+                tmp_path = str(att.get('tmp_path') or ('/workspace/tmp/' + name))
+                notes.append('[Fichier transmis temporairement lors de ce tour : '+name+' ('+tmp_path+')]'); continue
+            mime = str(att.get('mime') or '').lower(); typ = MIME.get(mime)
             if not typ or not opts.get(typ[0]) or not allows(model, typ[1]):
                 if current: raise HarborError('Pièce jointe non autorisée pour ce modèle ou ce réglage : ' + name)
                 notes.append('[Ancienne pièce jointe : '+name+' ; contenu non transmis.]'); continue

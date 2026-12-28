@@ -30,7 +30,14 @@ internal object InferenceStore {
     private const val PLACEHOLDER = "TOKEN_HABOR_DEFAULT_VALUE"
     private const val CUSTOM_LIST_KEY = "custom_providers_v1"
 
-    private fun prefs(c: Context) = c.getSharedPreferences("inference_v1", Context.MODE_PRIVATE)
+    private const val PREFS_BASE = "inference_v1"
+
+    private fun prefs(c: Context) =
+        c.applicationContext.getSharedPreferences(AccountScope.prefsName(PREFS_BASE, AccountScope.currentScope(c)), Context.MODE_PRIVATE)
+
+    fun migrateForScope(c: Context, scope: String) {
+        AccountScope.migrateLegacyPrefsOnce(c, PREFS_BASE, scope)
+    }
 
     fun isCustom(id: String): Boolean = id.startsWith(CUSTOM_PREFIX)
     fun supportsSubagents(id: String): Boolean = id == TH || isCustom(id)
