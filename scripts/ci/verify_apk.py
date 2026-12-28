@@ -140,6 +140,8 @@ def main():
         for line in text.splitlines():
             if "certificate SHA-256 digest:" in line:
                 summary["cert_sha256"] = line.rsplit(":", 1)[-1].strip()
+            if "certificate SHA-1 digest:" in line:
+                summary["cert_sha1"] = line.rsplit(":", 1)[-1].strip()
         summary["v2_scheme"] = "v2 scheme: true" in text
 
     summary["ok"] = not failures

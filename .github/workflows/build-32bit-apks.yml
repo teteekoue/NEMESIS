@@ -227,6 +227,23 @@ jobs:
             --abi "$ABI" --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
             --output "dist/verify-$ABI.json"
           FINAL="NEMESIS-v${VERSION_NAME}-32bit-${ABI}.apk"
+          CERT_SHA1=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("cert_sha1","") or "")' "dist/verify-$ABI.json" 2>/dev/null || true)
+          CERT_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("cert_sha256","") or "")' "dist/verify-$ABI.json" 2>/dev/null || true)
+          REG_SHA1=$(python3 -c 'import json,sys; d=json.load(open("app/google-services.json")); hs=sorted({o.get("android_info",{}).get("certificate_hash","") for c in d.get("client",[]) for o in c.get("oauth_client",[]) if o.get("client_type")==1 and o.get("android_info",{}).get("certificate_hash")}); print(",".join(hs))' 2>/dev/null || true)
+          {
+            echo "### Signing certificate ($ABI)"
+            echo "- SHA-1: \`$CERT_SHA1\`"
+            echo "- SHA-256: \`$CERT_SHA256\`"
+            echo "- Google OAuth registered SHA-1 (google-services.json): \`$REG_SHA1\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$CERT_SHA1" ] && [ -n "$REG_SHA1" ]; then
+            case ",$REG_SHA1," in
+              *",${CERT_SHA1,,},"*) echo "::notice title=Google OAuth SHA1 $ABI::signing SHA-1 is registered in google-services.json" ;;
+              *) echo "::warning title=Google OAuth SHA1 mismatch $ABI::signing SHA-1 $CERT_SHA1 is NOT the registered Android OAuth SHA-1 ($REG_SHA1); Google Sign-In/connectors will fail until this fingerprint is added to the Firebase Android app" ;;
+            esac
+          fi
+          echo "::notice title=Signing cert SHA1 $ABI::$CERT_SHA1"
+          echo "::notice title=Signing cert SHA256 $ABI::$CERT_SHA256"
           cp app/build/outputs/apk/release/app-release.apk "dist/$FINAL"
           cp app/build/outputs/apk/androidTest/release/app-release-androidTest.apk \
              "dist/nemesis-${ABI}-androidTest.apk"
