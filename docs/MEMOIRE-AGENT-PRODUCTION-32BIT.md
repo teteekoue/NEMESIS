@@ -10,8 +10,11 @@
 > beta.22 (run `52116633408`) et confirmé fonctionnel par l'utilisateur
 > sur l'appareil ARM32 réel** (installation Alpine OK). Voir ligne 8 du
 > tableau §2 : ne plus jamais faire dépendre la fin d'installation d'une
-> exécution guest. Le pipeline CI ne construit plus que l'armeabi-v7a
-> (x86 gelé/stable depuis la beta.21).
+> exécution guest. **1.0.0 (2026-12-28, run `52200584772`)** : sur
+> `main` fusionné (`c7ddbae`), pipeline de nouveau complète —
+> armeabi-v7a + x86 + arm64-v8a signés avec le **bundle unique**
+> `NEMESIS_SIGNING_BUNDLE_B64` (confirmé : aucune annotation éphémère),
+> émulateur x86 restauré (Alpine OK 47 s, Debian OK 660 s).
 >
 > Voir aussi `docs/BUILD-32BIT-CI.md` (workflow détaillé) et les règles
 > du dépôt dans `AGENTS.md` (aucun secret/token dans Git, ne jamais
@@ -22,16 +25,16 @@
 1. **Ne pas fabriquer d'APK en local ni d'embarqué.** Les environnements
    se téléchargent *après* l'installation de l'APK (méthode historique,
    aucun rootfs dans l'APK). Deux APK séparés, un seul ABI chacun :
-   L'APK livré est l'armeabi-v7a seul (le x86 est gelé depuis la
-   beta.21 ; son dernier build est celui du run `52110877764`).
+   Depuis la 1.0.0, trois APK par run : armeabi-v7a, x86 et arm64-v8a
+   (`nemesis-32bit-<abi>`), même clé de signature pour les trois.
 2. **Utiliser le workflow existant** `.github/workflows/build-32bit-apks.yml`.
    Un push sur `arena/**` le déclenche (le `workflow_dispatch` ne marche
    que depuis la branche par défaut). Jobs : `verify-host`
-   (`scripts/ci/verify_rootfs.py` + tests Python) → `build` armeabi-v7a
-   uniquement (`-PnemesisAbis=armeabi-v7a :app:assembleRelease` +
-   androidTest, `scripts/ci/verify_apk.py`). Le leg x86 et le job
-   `emulator-x86` ont été **retirés en beta.21** (x86 stable, on ne le
-   reconstruit plus ; les restaurer depuis l'historique Git si besoin).
+   (`scripts/ci/verify_rootfs.py` + tests Python, rootfs des 3 ABI) →
+   `build` ×3 ABI (`-PnemesisAbis=<abi> :app:assembleRelease` +
+   androidTest, `scripts/ci/verify_apk.py` étendu arm64 : classe ELF 2,
+   machine 183) → `emulator-x86` (installe Alpine **et** Debian dans
+   l'app sur l'émulateur API 29, APK x86).
 3. **Lire les commentaires de commit du run** : c'est la seule source de
    vérité accessible hors CI (les logs/téléchargements d'artefacts
    échouent depuis le sandbox). Ordre attendu : precheck → Alpine →
@@ -43,10 +46,13 @@
 5. **Livraison = artefacts du run** (`nemesis-32bit-<abi>`), **jamais de
    release GitHub** (consigne utilisateur permanente — une release
    créée par un ancien run doit être supprimée avec son tag).
-6. **Signature** : sans les secrets `NEMESIS_KEYSTORE_*`, la clé CI est
-   éphémère par run → l'utilisateur doit désinstaller le build
-   précédent avant d'en installer un nouveau. Avec les secrets, les
-   builds CI s'installent les uns sur les autres.
+6. **Signature** : le secret **unique** `NEMESIS_SIGNING_BUNDLE_B64`
+   (bundle JSON : keystore + mots de passe + alias + type) est en place
+   et **confirmé utilisé** depuis la 1.0.0 (aucune annotation éphémère
+   sur les jobs build) : les 3 APK d'un run et tous les runs suivants
+   partagent la même clé → mises à jour installables par-dessus. Sans
+   ce secret, fallback éphémère par run (désinstallation requise).
+   Le bundle de secours est dans `nemesis-signing-backup/` (ignoré Git).
 
 Prérequis CI déjà dans le workflow (ne pas retirer) : Java 21,
 **Python 3.11** (exigé par Chaquopy), SDK `platforms;android-36`,

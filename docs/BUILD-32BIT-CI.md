@@ -129,6 +129,43 @@ Le premier build signé avec la clé persistante ne pourra pas s'installer
 par-dessus un build éphémère précédent : une désinstallation de l'ancien
 APK de test sera nécessaire (sans supprimer `/sdcard/Nemesis`).
 
+## Validation 1.0.0 (run 52200584772, commit ff4c16f) — 3 ABI, signature persistante
+
+Fusion de `main` `c7ddbae` (version 1.0.0 + Firebase ; `proot_runtime`
+inchangé par main, le runtime beta.22 validé est conservé tel quel),
+versionCode 30. Pipeline complète restaurée : `verify-host` (rootfs
+x86/armhf/aarch64 + indices officiels des 3 ABI), builds **armeabi-v7a +
+x86 + arm64-v8a** (pureté ABI/ELF/signature par `verify_apk.py` étendu :
+arm64 = classe 2, machine 183), puis `emulator-x86`.
+
+**CI entièrement verte** : host checks OK ; 3 builds OK ; émulateur x86
+**Alpine OK (47.467 s)** et **Debian OK (660.389 s)**, `proof=` présents
+dans les commentaires de commit. Artefacts : `nemesis-32bit-armeabi-v7a`
+id 18012028113, `nemesis-32bit-x86` id 18012362209,
+`nemesis-32bit-arm64-v8a` id 18012685668. Aucune release créée.
+
+**Signature persistante confirmée** : aucune annotation « EPHEMERAL »
+sur les 3 jobs build du run → le secret unique
+`NEMESIS_SIGNING_BUNDLE_B64` est détecté, décodé et utilisé partout
+(même clé pour les 3 APK et les runs suivants ; le bundle de secours
+est dans `nemesis-signing-backup/`, ignoré par Git). Premier build
+signé durablement : pour passer d'un build éphémère (beta.23/24) à la
+1.0.0, désinstaller l'ancien APK de test (signature différente) sans
+toucher `/sdcard/Nemesis` ; ensuite les mises à jour s'installent
+par-dessus.
+
+Correctifs trouvés pendant cette validation : `::add-mask::` du bundle
+à envoyer sur stderr (pas dans `GITHUB_ENV`) ; `app/google-services.json`
+requis pour `R.string.default_web_client_id` (Firebase) ; assertion du
+test émulateur alignée sur le label `[verify-host]` (preuves beta.22).
+
+Limites de preuve à garder en tête : l'exécution Alpine/Debian est
+prouvée en CI sur x86 (émulateur) et, pour l'armeabi-v7a, sur l'appareil
+réel de l'utilisateur en beta.22 (runtime inchangé par la fusion) ;
+l'arm64-v8a est vérifié statiquement (ELF/pureté/signature) et côté
+rootfs hôte, sans exécution CI possible — première installation sur
+appareil arm64 à confirmer par l'utilisateur.
+
 ## Validation du 2026-12-27 (run 52116633408, commit 607c660, beta.22/code 27) — preuves hôte
 
 CI ARM-only verte (host checks + build armeabi-v7a). Artefact
