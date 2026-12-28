@@ -197,6 +197,18 @@ code 10 (developer error/OAuth) d'une vraie annulation (12501).
 **Ne pas livrer de build « 1.0.0 corrigée » tant que l'annotation
 mismatch est présente.**
 
+Mise à jour du même jour : la CI sélectionne désormais automatiquement,
+parmi les secrets présents, le keystore dont l'empreinte correspond à
+l'enregistrement OAuth (SHA-1 `7f19df49…470d2` / SHA-256
+`f1628fd4…5eb3`, capture du propriétaire). Pour signer les builds avec
+cette clé sans modifier AI Studio, il suffit de déposer le fichier
+`my-upload-key.jks` du projet AI Studio dans les secrets GitHub sous la
+forme legacy (`NEMESIS_KEYSTORE_BASE64` + `NEMESIS_KEYSTORE_PASSWORD` +
+`NEMESIS_KEY_PASSWORD` + `NEMESIS_KEY_ALIAS=upload`) : les annotations
+du job affichent alors `Signing key selected: legacy` et l'annotation
+mismatch disparaît. Sans ce fichier, aucune empreinte seule ne peut
+signer un APK.
+
 ## Validation du 2026-12-27 (run 52116633408, commit 607c660, beta.22/code 27) — preuves hôte
 
 CI ARM-only verte (host checks + build armeabi-v7a). Artefact

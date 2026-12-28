@@ -114,7 +114,7 @@ jobs:
           EXPECTED_SHA256="f1628fd4835b9b1bc2bab6a777795233d24dfffcc6554395e1c5c922acab5eb3"
           fp_of() {
             keytool -list -v -keystore "$1" -storepass "$2" -alias "$3" 2>/dev/null \
-              | awk '/^SHA1:/{a=$2} /^SHA256:/{b=$2} END{print a, b}' \
+              | awk '/SHA1:/{a=$2} /SHA256:/{b=$2} END{print a, b}' \
               | tr -d ':' | tr '[:upper:]' '[:lower:]'
           }
           emit_env() {
@@ -290,7 +290,7 @@ jobs:
           if [ -n "$CERT_SHA1" ] && [ -n "$REG_SHA1" ]; then
             case ",$REG_SHA1," in
               *",${CERT_SHA1,,},"*) echo "::notice title=Google OAuth SHA1 $ABI::signing SHA-1 is registered in google-services.json" ;;
-              *) echo "::warning title=Google OAuth SHA1 mismatch $ABI::signing SHA-1 $CERT_SHA1 is NOT the registered Android OAuth SHA-1 ($REG_SHA1); Google Sign-In/connectors will fail until this fingerprint is added to the Firebase Android app" ;;
+              *) echo "::warning title=Google OAuth SHA1 mismatch $ABI::signing SHA-1 $CERT_SHA1 is NOT the registered Android OAuth SHA-1 ($REG_SHA1); Google Sign-In/connectors will fail until the build is signed with the registered key" ;;
             esac
           fi
           echo "::notice title=Signing cert SHA1 $ABI::$CERT_SHA1"
