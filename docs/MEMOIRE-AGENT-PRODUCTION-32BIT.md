@@ -45,9 +45,11 @@
 4. **CI ne prouve que le x86.** L'armeabi-v7a n'est que vérifié
    statiquement (pureté ABI/ELF/signature, rootfs armhf sur l'hôte) :
    la validation d'exécution ARM32 se fait sur l'appareil réel.
-5. **Livraison = artefacts du run** (`nemesis-32bit-<abi>`), **jamais de
-   release GitHub** (consigne utilisateur permanente — une release
-   créée par un ancien run doit être supprimée avec son tag).
+5. **Livraison = artefacts du run** (`nemesis-32bit-<abi>`) ; le build
+   ne crée jamais de release — la publication (v1.0.0, v1.0.1) est un
+   transfert manuel d'artefacts validés via
+   `publish-1.0.0-release.yml`, sans rebuild, à la demande du
+   propriétaire.
 6. **Signature** : le secret **unique** `NEMESIS_SIGNING_BUNDLE_B64`
    (bundle JSON : keystore + mots de passe + alias + type) est en place
    et **confirmé utilisé** depuis la 1.0.0 (aucune annotation éphémère
@@ -128,5 +130,7 @@ Prérequis CI déjà dans le workflow (ne pas retirer) : Java 21,
   repli. Toute nouvelle vérification doit réessayer et tolérer un crash
   après production de la sortie, sans condamner une installation
   réussie. Correctif de référence : beta.22 (ligne 8).
-- Aucune release GitHub, aucun secret dans le dépôt, aucune donnée de
-  l'appareil (`/sdcard/Nemesis`, session DeepSeek) touchée par les tests.
+- Aucune release créée par le build (publications manuelles
+  propriétaires uniquement, voir §1.5), aucun secret dans le dépôt,
+  aucune donnée de l'appareil (`/sdcard/Nemesis`, session DeepSeek)
+  touchée par les tests.

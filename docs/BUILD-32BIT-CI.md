@@ -25,10 +25,14 @@ Actions du dépôt → **Build 32-bit APKs (armeabi-v7a + x86)** → *Run workfl
   instrumentés sur un émulateur API 29 `x86_64` démarré manuellement
   (voir ci-dessous).
 
-**Aucune release GitHub n'est créée par ce workflow** (décision du
-24 décembre 2026) : les deux APK sont livrées uniquement en **artefacts du
-run** (page du run Actions → section *Artifacts* → `nemesis-32bit-<abi>`),
-avec `SHA256SUMS.txt` dans chaque artefact.
+**Ce workflow de build ne crée aucune release** : les APK sont livrées
+en **artefacts du run** (page du run Actions → section *Artifacts* →
+`nemesis-32bit-<abi>`), avec `SHA256SUMS.txt` dans chaque artefact.
+La publication en release est un acte manuel séparé, à la demande du
+propriétaire : le workflow `publish-1.0.0-release.yml` (déclenché par
+création du tag) transfère les artefacts d'un run validé vers la
+release sans reconstruire. Releases publiées : `v1.0.0` (run
+`52251951527`) et `v1.0.1` (run `52375241776`), le 2026-12-28.
 
 Un `push` sur `main` relance les builds (artefacts du run), sans émulateur.
 Un `push` sur une branche de session `arena/*` lance en plus l'émulateur :
