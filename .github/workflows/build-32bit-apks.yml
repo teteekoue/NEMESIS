@@ -397,6 +397,12 @@ jobs:
             echo "app=$APP_APK test=$TEST_APK"
             timeout -k 30 600 adb install -r "$APP_APK"; echo "install app exit=$?"
             timeout -k 30 600 adb install -r "$TEST_APK"; echo "install test exit=$?"
+            TEST_PATH=$(timeout -k 10 60 adb shell pm path com.nemesis.apk.test 2>/dev/null | tr -d '\r')
+            if [ -z "$TEST_PATH" ]; then
+              echo "test apk missing on device, retrying install"
+              timeout -k 30 600 adb install -r "$TEST_APK"; echo "install test retry exit=$?"
+              timeout -k 10 60 adb shell pm path com.nemesis.apk.test
+            fi
             timeout -k 10 60 adb shell pm path com.nemesis.apk
             RUNNER=com.nemesis.apk.test/androidx.test.runner.AndroidJUnitRunner
             nohup adb logcat -v threadtime > instrumented-logcat.log 2>&1 &
