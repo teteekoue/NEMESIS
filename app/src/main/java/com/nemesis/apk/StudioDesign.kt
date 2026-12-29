@@ -63,6 +63,8 @@ internal object StudioDesign {
     val tint: Int get() = if (isDark) 0xFF122D45.toInt() else 0xFFDFF0FC.toInt()
     val success: Int get() = if (isDark) 0xFF4DD0A7.toInt() else 0xFF1F7A63.toInt()
     val successTint: Int get() = if (isDark) 0xFF13332C.toInt() else 0xFFE3F5EF.toInt()
+    val warning: Int get() = if (isDark) 0xFFF2B85B.toInt() else 0xFFB06D09.toInt()
+    val warningTint: Int get() = if (isDark) 0xFF3A2C16.toInt() else 0xFFFEF3E1.toInt()
     val error: Int get() = if (isDark) 0xFFF06A78.toInt() else 0xFFC23B48.toInt()
     val errorTint: Int get() = if (isDark) 0xFF3A1F26.toInt() else 0xFFFCEBED.toInt()
     val codeBg: Int get() = if (isDark) 0xFF0F1A27.toInt() else 0xFFE9F2FA.toInt()

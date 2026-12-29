@@ -21,6 +21,15 @@ class HarborError(ValueError):
     pass
 
 
+class ToolProtocolError(HarborError):
+    """Side-effect-free tool-call formatting/truncation error safe to auto-retry silently."""
+    def __init__(self, message, *, truncated=False, tool_names=(), reason=''):
+        super().__init__(message)
+        self.truncated = bool(truncated)
+        self.tool_names = tuple(tool_names or ())
+        self.reason = str(reason or '')
+
+
 def positive(value):
     try:
         n = int(value)
@@ -259,54 +268,163 @@ def check_budget(payload, opts):
         raise HarborError('Historique complet et outils trop longs (estimation texte : %d tokens, sortie réservée : %d, fenêtre : %d). Aucun message tronqué.'%(tokens,out,limit))
 
 
-def arguments(text):
+MAX_TOOL_ARG_BYTES = 512 * 1024
+
+
+def _strict_loads_dict(text):
     def unique(pairs):
-        obj={}
-        for k,v in pairs:
-            if k in obj: raise ValueError('duplicate key')
-            obj[k]=v
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError('duplicate key')
+            obj[k] = v
         return obj
+    args = json.loads(
+        text,
+        object_pairs_hook=unique,
+        parse_constant=lambda _: (_ for _ in ()).throw(ValueError('non-finite')),
+    )
+    if not isinstance(args, dict):
+        raise ValueError('not a dict')
+    return args
+
+
+def _escape_raw_controls_in_strings(text):
+    """Escape raw newlines, tabs, CRs, and C0 control chars occurring inside JSON string literals."""
+    out = []
+    in_str = False
+    escaped = False
+    for ch in text:
+        if not in_str:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+            continue
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == '\\':
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_str = False
+            continue
+        o = ord(ch)
+        if ch == '\n':
+            out.append('\\n')
+        elif ch == '\r':
+            out.append('\\r')
+        elif ch == '\t':
+            out.append('\\t')
+        elif o < 0x20:
+            out.append('\\u%04x' % o)
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+
+def _try_repair_json_args(text):
+    """Safely fix harmless LLM JSON quirks (fences, trailing commas, raw control chars in strings).
+    Never blindly closes a truncated JSON object or string literal."""
+    if not isinstance(text, str):
+        return None
+    s = text.strip()
+    if not s:
+        return {}
+    # Strip markdown code fences if a model wrapped JSON arguments in ```json ... ```
+    if s.startswith('```'):
+        s = re.sub(r'^```(?:json)?\s*', '', s, flags=re.IGNORECASE)
+        s = re.sub(r'\s*```$', '', s).strip()
+    # Try direct strict load after stripping fences/whitespace
     try:
-        if not isinstance(text,str) or len(text.encode('utf-8'))>128*1024: raise ValueError()
-        args=json.loads(text,object_pairs_hook=unique,parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-        if not isinstance(args,dict): raise ValueError()
-        return args
-    except (ValueError,RecursionError,UnicodeError):
-        raise HarborError('Arguments d’outil incomplets ou invalides. Aucune action de cette réponse exécutée.') from None
+        parsed = _strict_loads_dict(s)
+        return parsed
+    except (ValueError, RecursionError, UnicodeError):
+        pass
+    # Fix raw control chars inside quoted strings and trailing commas before } or ]
+    cleaned = _escape_raw_controls_in_strings(s)
+    cleaned = re.sub(r',(\s*[}\]])', r'\1', cleaned)
+    try:
+        return _strict_loads_dict(cleaned)
+    except (ValueError, RecursionError, UnicodeError):
+        pass
+    # Some OpenAI-compat proxies emit concatenated JSON objects or trailing noise after the closing brace
+    if cleaned.startswith('{'):
+        try:
+            decoder = json.JSONDecoder()
+            obj, idx = decoder.raw_decode(cleaned)
+            if isinstance(obj, dict) and cleaned[idx:].strip() == '':
+                return obj
+        except (ValueError, RecursionError):
+            pass
+    return None
+
+
+def arguments(text, *, tool_name=''):
+    try:
+        if not isinstance(text, str) or len(text.encode('utf-8')) > MAX_TOOL_ARG_BYTES:
+            raise ValueError('size')
+        return _strict_loads_dict(text)
+    except (ValueError, RecursionError, UnicodeError):
+        repaired = _try_repair_json_args(text) if isinstance(text, str) and len(text.encode('utf-8')) <= MAX_TOOL_ARG_BYTES else None
+        if isinstance(repaired, dict):
+            return repaired
+        raise ToolProtocolError(
+            'Arguments d’outil incomplets ou invalides. Aucune action de cette réponse exécutée.',
+            truncated=False,
+            tool_names=(tool_name,) if tool_name else (),
+            reason='invalid_json_arguments',
+        ) from None
 
 
 class _Calls:
-    """Join native SSE deltas by index. Never infer actions from text or repair incomplete JSON."""
+    """Join native SSE deltas by index. Safely repairs harmless JSON quirks, never fabricates truncated writes."""
     def __init__(self): self.slots={}; self.size=0
 
     def extend(self, chunks):
-        if not isinstance(chunks,list): raise HarborError('Flux d’appels d’outils invalide.')
+        if not isinstance(chunks,list): raise ToolProtocolError('Flux d’appels d’outils invalide.', reason='invalid_chunks')
         for c in chunks:
             i=c.get('index')
             if type(i) is not int or not 0<=i<32 or c.get('type') not in (None,'function'):
-                raise HarborError('Type ou index d’appel d’outil invalide.')
+                raise ToolProtocolError('Type ou index d’appel d’outil invalide.', reason='invalid_index')
             slot=self.slots.setdefault(i,{'id':'','name':'','arguments':[]})
             f=c.get('function') or {}
             for k,fragment in [('id',c.get('id')),('name',f.get('name')),('arguments',f.get('arguments'))]:
                 if fragment is None: continue
-                if not isinstance(fragment,str): raise HarborError('Fragment d’appel d’outil invalide.')
+                if not isinstance(fragment,str): raise ToolProtocolError('Fragment d’appel d’outil invalide.', reason='invalid_fragment')
                 self.size+=len(fragment.encode('utf-8'))
-                if self.size>MAX_RESPONSE: raise HarborError('Appels d’outils trop volumineux.')
+                if self.size>MAX_RESPONSE: raise ToolProtocolError('Appels d’outils trop volumineux.', truncated=True, reason='max_response')
                 if k=='arguments': slot[k].append(fragment)
                 elif fragment!=slot[k]:
-                    if len(slot[k])+len(fragment)>160: raise HarborError('Identifiant d’appel trop long.')
+                    if len(slot[k])+len(fragment)>160: raise ToolProtocolError('Identifiant d’appel trop long.', reason='id_too_long')
                     slot[k]+=fragment
 
     def message(self,content,finish):
+        names = tuple(self.slots[k]['name'] for k in sorted(self.slots) if self.slots[k].get('name'))
+        truncated = (finish == 'length')
         if finish!='tool_calls' or not self.slots or sorted(self.slots)!=list(range(len(self.slots))):
-            raise HarborError('Appel d’outil non terminé par le modèle. Aucune action de cette réponse exécutée.')
+            raise ToolProtocolError(
+                'Appel d’outil non terminé par le modèle. Aucune action de cette réponse exécutée.',
+                truncated=truncated,
+                tool_names=names,
+                reason='unfinished_tool_call',
+            )
         calls=[]; seen=set()
         for i in range(len(self.slots)):
             item=self.slots[i]; cid=item['id']; name=item['name']; args=''.join(item['arguments'])
             if not re.fullmatch(r'[A-Za-z0-9_.:\-]{1,160}',cid) or cid in seen or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_\-]{0,63}',name):
-                raise HarborError('Identifiant d’appel d’outil invalide ou répété. Aucune action de cette réponse exécutée.')
-            arguments(args)  # validate every entry before any can be dispatched
-            seen.add(cid); calls.append({'id':cid,'type':'function','function':{'name':name,'arguments':args}})
+                raise ToolProtocolError(
+                    'Identifiant d’appel d’outil invalide ou répété. Aucune action de cette réponse exécutée.',
+                    truncated=truncated,
+                    tool_names=names,
+                    reason='invalid_call_id_or_name',
+                )
+            parsed_args = arguments(args, tool_name=name)  # validate/repair every entry before any can be dispatched
+            normalized = json.dumps(parsed_args, ensure_ascii=False, separators=(',', ':'))
+            seen.add(cid); calls.append({'id':cid,'type':'function','function':{'name':name,'arguments':normalized}})
         return {'role':'assistant','content':content or None,'tool_calls':calls}
 
 

@@ -44,16 +44,14 @@ internal object StudyNotebookView {
     )
 
     val STUDIO_TYPES = listOf(
-        StudioType("audio_overview", "Résumé audio", "Podcast à 2 voix + TTS", "podcast", 0xFF2563EB.toInt(), 0x182563EB),
         StudioType("video_explainer", "Vidéo faceless", "Vidéo MP4 + voix synchro", "video", 0xFFE11D48.toInt(), 0x18E11D48),
-        StudioType("presentation", "Présentation", "Diaporama HTML pro", "slides", 0xFF7C3AED.toInt(), 0x187C3AED),
-        StudioType("infographic", "Infographie SVG", "Graphismes vectoriels", "chart", 0xFF0D9488.toInt(), 0x180D9488),
-        StudioType("quiz", "Quiz interactif", "QCM corrigés & score", "quiz", 0xFFD97706.toInt(), 0x18D97706),
-        StudioType("flashcards", "Fiches révision", "Cartes recto / verso", "cards", 0xFF059669.toInt(), 0x18059669),
-        StudioType("mindmap", "Arbre de liaison", "Carte mentale interactive", "mindmap", 0xFF4F46E5.toInt(), 0x184F46E5),
-        StudioType("summary_table", "Tableau synthèse", "Comparatif structuré", "table", 0xFF0284C7.toInt(), 0x180284C7),
-        StudioType("study_guide", "Guide & rapport", "Glossaire, notes & FAQ", "book", 0xFF475569.toInt(), 0x18475569),
-        StudioType("timeline", "Frise chrono.", "Étapes clés & dates", "timeline", 0xFFEA580C.toInt(), 0x18EA580C)
+        StudioType("presentation", "Présentation", "Diaporama & export PDF", "slides", 0xFF7C3AED.toInt(), 0x187C3AED),
+        StudioType("infographic", "Infographie", "Synthèse visuelle · PDF", "chart", 0xFF0D9488.toInt(), 0x180D9488),
+        StudioType("quiz", "Quiz interactif", "QCM corrigés · export PDF", "quiz", 0xFFD97706.toInt(), 0x18D97706),
+        StudioType("flashcards", "Fiches révision", "Cartes recto / verso · PDF", "cards", 0xFF059669.toInt(), 0x18059669),
+        StudioType("mindmap", "Arbre de liaison", "Carte mentale · export PDF", "mindmap", 0xFF4F46E5.toInt(), 0x184F46E5),
+        StudioType("summary_table", "Tableau synthèse", "Export Excel & PDF", "table", 0xFF0284C7.toInt(), 0x180284C7),
+        StudioType("study_guide", "Guide & rapport", "Glossaire & FAQ · PDF", "book", 0xFF475569.toInt(), 0x18475569)
     )
 
     private fun accentColor(name: String): Pair<Int, Int> = when (name) {

@@ -61,6 +61,9 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
     private fun safeDocId(raw: String): String =
         raw.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120).ifBlank { "item" }
 
+    private fun safeNonNegDouble(raw: Double): Double =
+        if (raw.isFinite() && raw >= 0.0) raw else 0.0
+
     private fun validStyle(raw: String): String = when (raw.trim().lowercase()) {
         "concise", "detailed", "technical" -> raw.trim().lowercase()
         else -> "balanced"
@@ -236,8 +239,8 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
                 "workspaceName" to sessionJson.optString("workspace_name").take(120),
                 "conversationUrl" to sessionJson.optString("conversation_url").takeIf { it.isNotBlank() }?.take(1024),
                 "messageCount" to messages.length().toLong().coerceIn(0L, 100000L),
-                "localCreated" to sessionJson.optDouble("created", 0.0).coerceAtLeast(0.0),
-                "localUpdated" to sessionJson.optDouble("updated", 0.0).coerceAtLeast(0.0),
+                "localCreated" to safeNonNegDouble(sessionJson.optDouble("created", 0.0)),
+                "localUpdated" to safeNonNegDouble(sessionJson.optDouble("updated", 0.0)),
                 "updatedAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null }.toMutableMap()
 
@@ -249,30 +252,76 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
                 convRef.update(convBase).awaitResult()
             }
 
-            // Write messages in safe chunks (Firestore batch limit is 500 ops)
-            var batch = db.batch()
-            var ops = 0
+            // Read existing messages so updates never overwrite immutable fields (createdAt, userId, sessionId).
+            val messagesCol = convRef.collection("messages")
+            path = messagesCol.path
+            val existingMsgsById = if (existingConv.exists()) {
+                messagesCol.get().awaitResult().documents.associateBy { it.id }
+            } else {
+                emptyMap()
+            }
+
+            // Deduplicate by docId (last entry wins) to avoid conflicting writes in the same batch.
+            val dedupedMessages = LinkedHashMap<String, Pair<Int, JSONObject>>(messages.length())
             for (i in 0 until messages.length()) {
                 val m = messages.optJSONObject(i) ?: continue
                 val localId = m.optLong("id", i.toLong()).coerceAtLeast(0L)
-                val msgId = "msg_$localId"
-                val msgRef = convRef.collection("messages").document(msgId)
-                val durationVal = if (m.isNull("duration_ms")) null else m.optLong("duration_ms", 0L).coerceAtLeast(0L)
+                dedupedMessages["msg_$localId"] = i to m
+            }
+
+            // Write messages in safe chunks (Firestore batch limit is 500 ops)
+            var batch = db.batch()
+            var ops = 0
+            for ((msgId, indexedMsg) in dedupedMessages) {
+                val (i, m) = indexedMsg
+                val localId = m.optLong("id", i.toLong()).coerceAtLeast(0L)
+                val msgRef = messagesCol.document(msgId)
+                val role = validRole(m.optString("role", "assistant"))
                 val text = m.optString("text", "").take(490000)
-                val msgPayload = mutableMapOf<String, Any?>(
-                    "userId" to uid,
-                    "sessionId" to sid,
-                    "localId" to localId,
-                    "role" to validRole(m.optString("role", "assistant")),
-                    "text" to text,
-                    "phase" to m.optString("phase", "").take(64),
-                    "durationMs" to durationVal,
-                    "rating" to m.optLong("rating", 0L).coerceIn(-1L, 1L),
-                    "localCreated" to m.optDouble("created", 0.0).coerceAtLeast(0.0),
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ).filterValues { it != null }
-                batch.set(msgRef, msgPayload)
+                val phase = m.optString("phase", "").take(64)
+                val durationVal = if (m.isNull("duration_ms")) null else m.optLong("duration_ms", 0L).coerceAtLeast(0L)
+                val rating = m.optLong("rating", 0L).coerceIn(-1L, 1L)
+                val localCreated = safeNonNegDouble(m.optDouble("created", 0.0))
+
+                val existingMsg = existingMsgsById[msgId]
+                if (existingMsg != null) {
+                    val unchanged =
+                        existingMsg.getLong("localId") == localId &&
+                            existingMsg.getString("role") == role &&
+                            existingMsg.getString("text") == text &&
+                            existingMsg.getString("phase") == phase &&
+                            existingMsg.getLong("rating") == rating &&
+                            ((existingMsg.get("localCreated") as? Number)?.toDouble() ?: -1.0) == localCreated &&
+                            (durationVal == null || existingMsg.getLong("durationMs") == durationVal)
+                    if (unchanged) continue
+
+                    val updatePayload = mutableMapOf<String, Any?>(
+                        "localId" to localId,
+                        "role" to role,
+                        "text" to text,
+                        "phase" to phase,
+                        "durationMs" to durationVal,
+                        "rating" to rating,
+                        "localCreated" to localCreated,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ).filterValues { it != null }
+                    batch.update(msgRef, updatePayload)
+                } else {
+                    val createPayload = mutableMapOf<String, Any?>(
+                        "userId" to uid,
+                        "sessionId" to sid,
+                        "localId" to localId,
+                        "role" to role,
+                        "text" to text,
+                        "phase" to phase,
+                        "durationMs" to durationVal,
+                        "rating" to rating,
+                        "localCreated" to localCreated,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ).filterValues { it != null }
+                    batch.set(msgRef, createPayload)
+                }
                 ops++
                 if (ops >= 300) {
                     batch.commit().awaitResult()
@@ -281,8 +330,13 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
                 }
             }
             if (ops > 0) batch.commit().awaitResult()
-            userRef.update(mapOf("lastSyncedAt" to FieldValue.serverTimestamp(), "updatedAt" to FieldValue.serverTimestamp()))
-                .awaitResult()
+            path = userRef.path
+            try {
+                userRef.update(mapOf("lastSyncedAt" to FieldValue.serverTimestamp(), "updatedAt" to FieldValue.serverTimestamp()))
+                    .awaitResult()
+            } catch (e: FirebaseFirestoreException) {
+                if (e.code != FirebaseFirestoreException.Code.NOT_FOUND) throw e
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -337,7 +391,7 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
                     mapOf(
                         "userId" to uid,
                         "content" to clean,
-                        "localCreated" to localCreated.coerceAtLeast(0.0),
+                        "localCreated" to safeNonNegDouble(localCreated),
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
@@ -346,7 +400,7 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
                 docRef.update(
                     mapOf(
                         "content" to clean,
-                        "localCreated" to localCreated.coerceAtLeast(0.0),
+                        "localCreated" to safeNonNegDouble(localCreated),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).awaitResult()
@@ -419,8 +473,8 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
                     "name" to name,
                     "mode" to if (p.optString("mode") == "work") "work" else "code",
                     "instructions" to p.optString("instructions").take(8000),
-                    "localCreated" to p.optDouble("created", 0.0).coerceAtLeast(0.0),
-                    "localUpdated" to p.optDouble("updated", 0.0).coerceAtLeast(0.0),
+                    "localCreated" to safeNonNegDouble(p.optDouble("created", 0.0)),
+                    "localUpdated" to safeNonNegDouble(p.optDouble("updated", 0.0)),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 if (!exists) {
@@ -464,13 +518,13 @@ internal class NemesisCloudRepository(private val db: FirebaseFirestore) {
                     "sessionId" to a.optString("session_id").take(128),
                     "title" to title,
                     "prompt" to a.optString("prompt").take(16000),
-                    "runAt" to a.optDouble("run_at", 0.0).coerceAtLeast(0.0),
+                    "runAt" to safeNonNegDouble(a.optDouble("run_at", 0.0)),
                     "repeat" to validRepeat(a.optString("repeat", "none")),
                     "status" to validStatus(a.optString("status", "paused")),
                     "runCount" to a.optLong("run_count", 0L).coerceAtLeast(0L),
                     "lastError" to a.optString("last_error").take(1000),
-                    "localCreated" to a.optDouble("created", 0.0).coerceAtLeast(0.0),
-                    "localUpdated" to a.optDouble("updated", 0.0).coerceAtLeast(0.0),
+                    "localCreated" to safeNonNegDouble(a.optDouble("created", 0.0)),
+                    "localUpdated" to safeNonNegDouble(a.optDouble("updated", 0.0)),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 if (!exists) {

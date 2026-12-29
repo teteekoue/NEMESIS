@@ -213,7 +213,7 @@ internal data class CloudDeviceSession(
     val manufacturer: String = "",
     val model: String = "",
     val androidVersion: String = "",
-    val appVersion: String = "1.0.0",
+    val appVersion: String = "1.0.2",
     val status: String = "active",
     @ServerTimestamp val lastActiveAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
@@ -270,9 +270,9 @@ internal object DeviceIdentity {
     fun androidVersion(): String = (Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString()).trim().take(40)
 
     fun appVersion(context: Context): String = try {
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName?.take(40).orEmpty().ifBlank { "1.0.0" }
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName?.take(40).orEmpty().ifBlank { "1.0.2" }
     } catch (_: Throwable) {
-        "1.0.0"
+        "1.0.2"
     }
 }
 

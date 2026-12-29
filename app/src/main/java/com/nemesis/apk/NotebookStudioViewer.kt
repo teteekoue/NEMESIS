@@ -1242,13 +1242,18 @@ p{margin:0;font-size:13.5px;color:#475569;line-height:1.5}
     private fun csvCell(v: String): String = "\"" + v.replace("\"", "\"\"") + "\""
 
     /**
-     * Builds a ready-to-save local file in cacheDir matching the artifact format:
-     * - audio_overview -> real .wav synthesized via Android TextToSpeech (fallback .html)
-     * - summary_table  -> .csv (UTF-8 BOM, Excel/Sheets friendly)
-     * - study_guide    -> .md
-     * - video_explainer / presentation / infographic / mindmap / quiz / flashcards / timeline -> standalone offline .html
+     * Builds a ready-to-save native file in cacheDir matching the artifact format:
+     * - video_explainer -> real offline .mp4 (H.264/AAC)
+     * - summary_table   -> real Excel .xlsx (or .pdf when preferredFormat == "pdf")
+     * - presentation / infographic / quiz / flashcards / mindmap / study_guide -> real vector .pdf
+     * Never exports static HTML.
      */
-    fun prepareDownloadFile(context: Context, artifact: JSONObject, cacheDir: java.io.File): ExportBundle {
+    fun prepareDownloadFile(
+        context: Context,
+        artifact: JSONObject,
+        cacheDir: java.io.File,
+        preferredFormat: String? = null
+    ): ExportBundle {
         val kind = artifact.optString("kind")
         val title = artifact.optString("title", "Artefact")
         val payload = artifact.optJSONObject("payload") ?: JSONObject()
@@ -1260,245 +1265,26 @@ p{margin:0;font-size:13.5px;color:#475569;line-height:1.5}
             val mp4Source = if (cached != null && cached.isFile && cached.length() > 16_000L) {
                 cached
             } else {
-                try {
-                    StudyVideoRenderer.renderToMp4(context, aid.ifBlank { "exp_${System.nanoTime()}" }, title, payload).file
-                } catch (_: Throwable) {
-                    null
-                }
+                StudyVideoRenderer.renderToMp4(context, aid.ifBlank { "exp_${System.nanoTime()}" }, title, payload).file
             }
-            if (mp4Source != null && mp4Source.isFile && mp4Source.length() > 16_000L) {
-                val copy = java.io.File.createTempFile("studio-dl-", ".mp4", cacheDir)
-                mp4Source.copyTo(copy, overwrite = true)
-                return ExportBundle("$base.mp4", "video/mp4", copy)
+            if (!mp4Source.isFile || mp4Source.length() <= 16_000L) {
+                throw IllegalStateException("Vidéo MP4 indisponible.")
             }
-            val html = buildStandaloneVideoHtml(title, payload)
-            val f = java.io.File.createTempFile("studio-dl-", ".html", cacheDir)
-            f.writeText(html, Charsets.UTF_8)
-            return ExportBundle("$base.html", "text/html", f)
-        }
-        if (kind == "audio_overview") {
-            val wav = trySynthesizePodcastWav(context, payload, cacheDir)
-            if (wav != null && wav.length() > 100) {
-                return ExportBundle("$base.wav", "audio/wav", wav)
-            }
-            val html = buildAudioScriptHtml(title, payload)
-            val f = java.io.File.createTempFile("studio-dl-", ".html", cacheDir)
-            f.writeText(html, Charsets.UTF_8)
-            return ExportBundle("$base-script.html", "text/html", f)
-        }
-        if (kind == "summary_table") {
-            val cols = payload.optJSONArray("columns") ?: JSONArray()
-            val rows = payload.optJSONArray("rows") ?: JSONArray()
-            val csv = buildString {
-                append('\uFEFF')
-                append((0 until cols.length()).joinToString(",") { csvCell(cols.optString(it)) }).append("\r\n")
-                for (r in 0 until rows.length()) {
-                    val rr = rows.optJSONArray(r) ?: continue
-                    append((0 until cols.length()).joinToString(",") { csvCell(rr.optString(it)) }).append("\r\n")
-                }
-            }
-            val f = java.io.File.createTempFile("studio-dl-", ".csv", cacheDir)
-            f.writeText(csv, Charsets.UTF_8)
-            return ExportBundle("$base.csv", "text/csv", f)
-        }
-        if (kind == "study_guide") {
-            val md = payload.optString("markdown").ifBlank { "# $title\n\n" }
-            val f = java.io.File.createTempFile("studio-dl-", ".md", cacheDir)
-            f.writeText(md, Charsets.UTF_8)
-            return ExportBundle("$base.md", "text/markdown", f)
+            val copy = java.io.File.createTempFile("studio-dl-", ".mp4", cacheDir)
+            mp4Source.copyTo(copy, overwrite = true)
+            return ExportBundle("$base.mp4", "video/mp4", copy)
         }
 
-        val html = when (kind) {
-            "infographic" -> payload.optString("html", "<html><body><p>Infographie vide.</p></body></html>")
-            "mindmap" -> buildMindMapHtml(payload)
-            "timeline" -> buildTimelineHtml(payload)
-            "video_explainer" -> buildStandaloneVideoHtml(title, payload)
-            "presentation" -> buildStandaloneDeckHtml(title, payload)
-            "quiz" -> buildStandaloneQuizHtml(title, payload)
-            "flashcards" -> buildStandaloneCardsHtml(title, payload)
-            else -> "<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>${safeHtmlEscape(title)}</title></head><body><pre>${safeHtmlEscape(exportAsText(kind, title, payload))}</pre></body></html>"
+        if (kind == "summary_table" && preferredFormat != "pdf") {
+            val xlsx = StudioNativeExporter.exportXlsx(title, payload, cacheDir)
+            return ExportBundle(
+                "$base.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                xlsx
+            )
         }
-        val f = java.io.File.createTempFile("studio-dl-", ".html", cacheDir)
-        f.writeText(html, Charsets.UTF_8)
-        return ExportBundle("$base.html", "text/html", f)
-    }
 
-    private fun trySynthesizePodcastWav(context: Context, payload: JSONObject, cacheDir: java.io.File): java.io.File? {
-        val segs = payload.optJSONArray("segments") ?: return null
-        if (segs.length() == 0) return null
-        val fullText = buildString {
-            for (i in 0 until segs.length()) {
-                val s = segs.optJSONObject(i) ?: continue
-                val t = s.optString("text").trim()
-                if (t.isNotEmpty()) {
-                    append(t)
-                    if (!t.endsWith(".") && !t.endsWith("!") && !t.endsWith("?")) append(".")
-                    append(" ")
-                }
-            }
-        }.trim().take(12000)
-        if (fullText.isBlank()) return null
-
-        val outFile = java.io.File.createTempFile("studio-audio-", ".wav", cacheDir)
-        val ready = java.util.concurrent.CountDownLatch(1)
-        var initOk = false
-        var ttsRef: android.speech.tts.TextToSpeech? = null
-        val main = android.os.Handler(android.os.Looper.getMainLooper())
-        main.post {
-            try {
-                ttsRef = android.speech.tts.TextToSpeech(context.applicationContext) { status ->
-                    initOk = status == android.speech.tts.TextToSpeech.SUCCESS
-                    ready.countDown()
-                }
-            } catch (_: Throwable) {
-                ready.countDown()
-            }
-        }
-        if (!ready.await(5, java.util.concurrent.TimeUnit.SECONDS) || !initOk) {
-            main.post { try { ttsRef?.shutdown() } catch (_: Throwable) {} }
-            outFile.delete()
-            return null
-        }
-        val done = java.util.concurrent.CountDownLatch(1)
-        var synthOk = false
-        val uttId = "podcast_export_" + System.currentTimeMillis()
-        main.post {
-            val t = ttsRef
-            if (t == null) { done.countDown(); return@post }
-            try {
-                t.language = java.util.Locale.FRENCH
-                t.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
-                    override fun onStart(id: String?) {}
-                    override fun onDone(id: String?) { if (id == uttId) { synthOk = true; done.countDown() } }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) { if (id == uttId) done.countDown() }
-                    override fun onError(id: String?, errorCode: Int) { if (id == uttId) done.countDown() }
-                })
-                val res = t.synthesizeToFile(fullText, null, outFile, uttId)
-                if (res != android.speech.tts.TextToSpeech.SUCCESS) done.countDown()
-            } catch (_: Throwable) {
-                done.countDown()
-            }
-        }
-        val finished = done.await(45, java.util.concurrent.TimeUnit.SECONDS)
-        main.post { try { ttsRef?.shutdown() } catch (_: Throwable) {} }
-        return if (finished && synthOk && outFile.exists() && outFile.length() > 100) outFile else { outFile.delete(); null }
-    }
-
-    private fun buildAudioScriptHtml(title: String, payload: JSONObject): String {
-        val segs = payload.optJSONArray("segments") ?: JSONArray()
-        val rows = buildString {
-            for (i in 0 until segs.length()) {
-                val s = segs.optJSONObject(i) ?: continue
-                val sp = s.optString("speaker", "A")
-                val name = safeHtmlEscape(s.optString("name", if (sp == "A") "Voix A" else "Voix B"))
-                val cls = if (sp == "A") "a" else "b"
-                append("<div class='seg $cls'><div class='sp'>$name</div><p>${safeHtmlEscape(s.optString("text"))}</p></div>")
-            }
-        }
-        return """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${safeHtmlEscape(title)}</title>
-<style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:760px;margin:0 auto;padding:24px;background:#f8fafc;color:#0f172a}
-h1{font-size:24px;margin:0 0 18px}.seg{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:14px 16px;margin-bottom:12px}
-.seg.a{border-left:4px solid #2563eb}.seg.b{border-left:4px solid #0d9488}.sp{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;margin-bottom:4px;color:#475569}p{margin:0;line-height:1.55}</style></head>
-<body><h1>${safeHtmlEscape(title)}</h1>$rows</body></html>"""
-    }
-
-    private fun buildStandaloneVideoHtml(title: String, payload: JSONObject): String {
-        val scenes = payload.optJSONArray("scenes") ?: JSONArray()
-        val arrJson = scenes.toString().replace("</", "<\\/")
-        return """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${safeHtmlEscape(title)}</title>
-<style>body{margin:0;background:#0f172a;color:#f8fafc;font-family:-apple-system,Segoe UI,Roboto,sans-serif;display:flex;flex-direction:column;min-height:100vh}
-.stage{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px;text-align:center}
-.card{max-width:860px;width:100%;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:20px;padding:28px}
-.badge{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#93c5fd;margin-bottom:10px}
-h1{font-size:28px;margin:0 0 14px}p.cap{font-size:17px;line-height:1.55;color:#e2e8f0;margin:16px 0 0}
-.bar{display:flex;gap:10px;justify-content:center;align-items:center;padding:16px;background:#020617;border-top:1px solid #1e293b}
-button{background:#2563eb;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;cursor:pointer}button.alt{background:#334155}
-svg{max-width:100%;height:auto;max-height:300px}</style></head><body>
-<div class="stage"><div class="card"><div class="badge" id="bdg"></div><h1 id="hd"></h1><div id="vis"></div><p class="cap" id="cap"></p></div></div>
-<div class="bar"><button class="alt" onclick="go(-1)">← Préc.</button><button id="playBtn" onclick="toggle()">▶ Lecture</button><button class="alt" onclick="go(1)">Suiv. →</button></div>
-<script>const S=$arrJson;let i=0,playing=false;
-function show(){const s=S[i]||{};document.getElementById('bdg').textContent='SCÈNE '+(i+1)+' / '+S.length;
-document.getElementById('hd').textContent=s.title||'';document.getElementById('cap').textContent=s.narration||'';
-document.getElementById('vis').innerHTML=String(s.svg||'').replace(/<script[\s\S]*?<\/script>/gi,'');}
-function go(d){i=(i+d+S.length)%Math.max(1,S.length);stopSpeech();show();if(playing)speak();}
-function stopSpeech(){if('speechSynthesis'in window)window.speechSynthesis.cancel();}
-function speak(){if(!('speechSynthesis'in window)||!S[i])return;const u=new SpeechSynthesisUtterance(S[i].narration||'');u.lang='fr-FR';
-u.onend=()=>{if(playing&&i<S.length-1){i++;show();speak();}else{playing=false;document.getElementById('playBtn').textContent='▶ Lecture';}};
-window.speechSynthesis.speak(u);}
-function toggle(){playing=!playing;document.getElementById('playBtn').textContent=playing?'⏸ Pause':'▶ Lecture';stopSpeech();if(playing)speak();}
-show();</script></body></html>"""
-    }
-
-    private fun buildStandaloneDeckHtml(title: String, payload: JSONObject): String {
-        val slides = payload.optJSONArray("slides") ?: JSONArray()
-        val arrJson = slides.toString().replace("</", "<\\/")
-        return """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${safeHtmlEscape(title)}</title>
-<style>body{margin:0;background:#eef2f7;color:#0f172a;font-family:-apple-system,Segoe UI,Roboto,sans-serif;display:flex;flex-direction:column;min-height:100vh}
-.wrap{flex:1;display:flex;align-items:center;justify-content:center;padding:24px}
-.slide{max-width:900px;width:100%;background:#fff;border:1px solid #cbd5e1;border-top:5px solid #2563eb;border-radius:18px;padding:34px;box-shadow:0 12px 30px rgba(15,23,42,.06)}
-.idx{font-size:11px;font-weight:700;letter-spacing:.1em;color:#2563eb;text-transform:uppercase}
-.hl{margin:12px 0;padding:12px 14px;border-left:4px solid #2563eb;background:#eff6ff;border-radius:10px;font-weight:700;color:#1d4ed8}
-.svgbox{margin:14px 0;text-align:center}.svgbox svg{max-width:100%;max-height:220px;height:auto}
-h1{font-size:28px;margin:8px 0 18px}ul{font-size:17px;line-height:1.65;padding-left:22px}.notes{margin-top:22px;padding:12px 14px;background:#f8fafc;border-radius:10px;font-size:13.5px;color:#475569}
-.nav{display:flex;gap:12px;justify-content:center;padding:16px}button{background:#2563eb;color:#fff;border:0;border-radius:10px;padding:10px 18px;cursor:pointer;font-size:14px}button.alt{background:#fff;color:#0f172a;border:1px solid #cbd5e1}</style></head><body>
-<div class="wrap"><div class="slide" id="card"><div class="idx" id="idx"></div><h1 id="t"></h1><div class="hl" id="hl"></div><div class="svgbox" id="sv"></div><ul id="b"></ul><div class="notes" id="n"></div></div></div>
-<div class="nav"><button class="alt" onclick="go(-1)">← Précédent</button><button onclick="go(1)">Suivant →</button></div>
-<script>const D=$arrJson;let i=0;
-function show(){const s=D[i]||{};const ac=/^#[0-9a-fA-F]{6}$/.test(s.accent||'')?s.accent:'#2563eb';
-document.getElementById('card').style.borderTopColor=ac;
-const idx=document.getElementById('idx');idx.style.color=ac;idx.textContent=(s.kicker?(s.kicker+' · '):'')+'DIAPOSITIVE '+(i+1)+' / '+D.length;
-document.getElementById('t').textContent=s.title||'';
-const hl=document.getElementById('hl');hl.textContent=s.highlight||'';hl.style.display=s.highlight?'block':'none';hl.style.borderLeftColor=ac;hl.style.color=ac;
-const sv=document.getElementById('sv');sv.innerHTML=String(s.svg||'').replace(/<script[\s\S]*?<\/script>/gi,'');sv.style.display=s.svg?'block':'none';
-const ul=document.getElementById('b');ul.innerHTML='';(s.points||s.bullets||[]).forEach(x=>{const li=document.createElement('li');li.textContent=x;ul.appendChild(li);});
-const n=document.getElementById('n');n.textContent=s.speaker_notes||'';n.style.display=s.speaker_notes?'block':'none';}
-function go(d){i=(i+d+D.length)%Math.max(1,D.length);show();}
-document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')go(1);if(e.key==='ArrowLeft')go(-1);});show();</script></body></html>"""
-    }
-
-    private fun buildStandaloneQuizHtml(title: String, payload: JSONObject): String {
-        val qs = payload.optJSONArray("questions") ?: JSONArray()
-        val arrJson = qs.toString().replace("</", "<\\/")
-        return """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${safeHtmlEscape(title)}</title>
-<style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:720px;margin:0 auto;padding:24px;background:#f8fafc;color:#0f172a}
-.card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:18px;margin-bottom:16px}
-.opt{display:block;width:100%;text-align:left;margin:8px 0;padding:11px 14px;border-radius:10px;border:1px solid #cbd5e1;background:#fff;cursor:pointer;font-size:14.5px}
-.opt.ok{background:#dcfce7;border-color:#16a34a}.opt.ko{background:#fee2e2;border-color:#dc2626}
-.exp{margin-top:8px;font-size:13px;color:#475569;background:#f1f5f9;padding:10px;border-radius:8px;display:none}</style></head><body>
-<h1>${safeHtmlEscape(title)}</h1><div id="score" style="margin-bottom:14px;font-weight:700;color:#2563eb"></div><div id="app"></div>
-<script>const Q=$arrJson;let ok=0,done=0;const app=document.getElementById('app');
-Q.forEach((q,qi)=>{const c=document.createElement('div');c.className='card';
-const h=document.createElement('h3');h.textContent=(qi+1)+'. '+(q.question||'');c.appendChild(h);
-const exp=document.createElement('div');exp.className='exp';exp.textContent=q.explanation||'';
-const raw=(q.answer_index!==undefined?q.answer_index:(q.correct_index!==undefined?q.correct_index:0));
-const orig=(q.options||[]).map((t,idx)=>({t,right:idx===raw}));
-for(let k=orig.length-1;k>0;k--){const r=Math.floor(Math.random()*(k+1));const tmp=orig[k];orig[k]=orig[r];orig[r]=tmp;}
-const correct=Math.max(0,orig.findIndex(x=>x.right));
-let locked=false;orig.forEach((o,oi)=>{const b=document.createElement('button');b.className='opt';b.textContent=String.fromCharCode(65+oi)+'. '+o.t;
-b.onclick=()=>{if(locked)return;locked=true;done++;if(oi===correct){b.classList.add('ok');ok++;}else{b.classList.add('ko');const good=c.querySelectorAll('.opt')[correct];if(good)good.classList.add('ok');}
-if(q.explanation)exp.style.display='block';document.getElementById('score').textContent='Score : '+ok+' / '+done;};c.appendChild(b);});
-c.appendChild(exp);app.appendChild(c);});</script></body></html>"""
-    }
-
-    private fun buildStandaloneCardsHtml(title: String, payload: JSONObject): String {
-        val cards = payload.optJSONArray("cards") ?: JSONArray()
-        val arrJson = cards.toString().replace("</", "<\\/")
-        return """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${safeHtmlEscape(title)}</title>
-<style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:640px;margin:0 auto;padding:24px;background:#f8fafc;color:#0f172a;text-align:center}
-.card{background:#fff;border:1px solid #cbd5e1;border-radius:18px;padding:40px 24px;min-height:180px;display:flex;align-items:center;justify-content:center;font-size:20px;cursor:pointer;margin:20px 0;box-shadow:0 8px 24px rgba(15,23,42,.06)}
-.hint{font-size:12px;color:#64748b}button{background:#2563eb;color:#fff;border:0;border-radius:10px;padding:10px 18px;margin:0 6px;cursor:pointer}</style></head><body>
-<h1>${safeHtmlEscape(title)}</h1><div class="hint" id="meta"></div>
-<div class="card" id="c" onclick="flip()"></div>
-<button onclick="go(-1)">← Préc.</button><button onclick="go(1)">Suiv. →</button>
-<script>const K=$arrJson;let i=0,back=false;
-function show(){const k=K[i]||{};document.getElementById('meta').textContent='Carte '+(i+1)+' / '+K.length+(back?' · VERSO':' · RECTO (touche pour retourner)');
-document.getElementById('c').textContent=back?(k.back||''):(k.front||'');}
-function flip(){back=!back;show();}function go(d){i=(i+d+K.length)%Math.max(1,K.length);back=false;show();}show();</script></body></html>"""
+        val pdf = StudioNativeExporter.exportPdf(kind, title, payload, cacheDir)
+        return ExportBundle("$base.pdf", "application/pdf", pdf)
     }
 }

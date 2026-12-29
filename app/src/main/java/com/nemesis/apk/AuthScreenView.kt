@@ -206,7 +206,7 @@ internal object AuthScreenView {
             includeFontPadding = false
         })
         gCopy.addView(TextView(context).apply {
-            text = "Synchronisation cloud privée sur votre compte"
+            text = "Sync cloud + Google Workspace lié automatiquement"
             textSize = 11.5f
             setTextColor(StudioDesign.muted)
             typeface = StudioDesign.body
