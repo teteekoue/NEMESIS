@@ -1,9 +1,10 @@
-# Publish the already-built APKs from run 52375241776 as GitHub Release
-# v1.0.1. This workflow NEVER builds APKs: it only downloads the three
-# nemesis-32bit-* artifacts from the source run and attaches them (renamed
-# to the v1.0.1 release version) to release v1.0.1.
+# Publish the already-built APKs from run 52548309001 as GitHub Release
+# v1.0.2 WITHOUT rebuilding. Owner correction (2026-12-29): the release
+# version is 1.0.2, while the APKs were built and validated as internal
+# versionName 1.0.3 / versionCode 33. Original v1.0.3 filenames are kept
+# and the release notes state this explicitly to avoid any confusion.
 
-name: Publish 1.0.1 release (attach run artifacts)
+name: Publish 1.0.2 release (attach run artifacts)
 
 on:
   workflow_dispatch:
@@ -15,61 +16,60 @@ permissions:
 
 jobs:
   publish:
-    name: "Attach run 52375241776 APKs to release v1.0.1"
-    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'v1.0.1'
+    name: "Attach run 52548309001 APKs to release v1.0.2"
+    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'v1.0.2'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Download APK artifacts from run 52375241776
+      - name: Download APK artifacts from run 52548309001
         uses: actions/download-artifact@v4
         with:
           pattern: nemesis-32bit-*
-          run-id: 52375241776
+          run-id: 52548309001
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts
 
-      - name: Rename APKs to v1.0.1 and list checksums
+      - name: List APKs and write release notes
         run: |
           set -euo pipefail
           find artifacts -type f | sort
-          mkdir -p release-assets
           echo "## APK files"
-          for f in artifacts/*/NEMESIS-v1.0.0-32bit-*.apk; do
+          for f in artifacts/*/NEMESIS-v1.0.3-32bit-*.apk; do
             [ -f "$f" ] || { echo "MISSING: $f"; exit 1; }
-            base=$(basename "$f")
-            abi=${base#NEMESIS-v1.0.0-32bit-}
-            abi=${abi%.apk}
-            out="release-assets/NEMESIS-v1.0.1-32bit-${abi}.apk"
-            cp "$f" "$out"
-            echo "- $out ($(stat -c%s "$out") bytes)"
+            echo "- $f ($(stat -c%s "$f") bytes)"
           done
-          count=$(find release-assets -name 'NEMESIS-v1.0.1-32bit-*.apk' | wc -l)
+          count=$(find artifacts -name 'NEMESIS-v1.0.3-32bit-*.apk' | wc -l)
           [ "$count" -eq 3 ] || { echo "expected exactly 3 APKs, found $count"; exit 1; }
           {
-            echo "## NEMESIS v1.0.1"
+            echo "## NEMESIS v1.0.2"
             echo ""
-            echo "APK officiels un par ABI, construits par le run"
-            echo "[52375241776](https://github.com/teteekoue/NEMESIS/actions/runs/52375241776)"
-            echo "(mise à jour main du 2026-12-28, mêmes clé et signature) :"
+            echo "> **Précision version (pour ne pas se tromper)** : cette release est étiquetée"
+            echo "> **v1.0.2** sur décision du propriétaire. Les APK attachés sont ceux du run"
+            echo "> [52548309001](https://github.com/teteekoue/NEMESIS/actions/runs/52548309001),"
+            echo "> compilés **sans reconstruction** avec versionName interne **1.0.3** /"
+            echo "> versionCode 33. Les noms de fichiers conservent donc \`v1.0.3\` :"
+            echo "> c'est la même version de code, seule l'étiquette de release est 1.0.2."
             echo ""
-            echo "- \`NEMESIS-v1.0.1-32bit-armeabi-v7a.apk\` — ARM 32 bits"
-            echo "- \`NEMESIS-v1.0.1-32bit-x86.apk\` — Intel/X86 32 bits"
-            echo "- \`NEMESIS-v1.0.1-32bit-arm64-v8a.apk\` — ARM 64 bits"
+            echo "APK officiels un par ABI, mêmes clé et signature que les versions précédentes :"
+            echo ""
+            echo "- \`NEMESIS-v1.0.3-32bit-armeabi-v7a.apk\` — ARM 32 bits"
+            echo "- \`NEMESIS-v1.0.3-32bit-x86.apk\` — Intel/X86 32 bits"
+            echo "- \`NEMESIS-v1.0.3-32bit-arm64-v8a.apk\` — ARM 64 bits"
             echo ""
             echo "Sommes SHA-256 des fichiers attachés :"
             echo ""
             echo '```'
-            (cd release-assets && sha256sum NEMESIS-v1.0.1-32bit-*.apk)
+            for f in artifacts/*/NEMESIS-v1.0.3-32bit-*.apk; do sha256sum "$f"; done
             echo '```'
           } > release-notes.md
           cat release-notes.md
 
-      - name: Create release v1.0.1 with the APKs attached
+      - name: Create release v1.0.2 with the APKs attached
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1
-          name: NEMESIS v1.0.1
+          tag_name: v1.0.2
+          name: NEMESIS v1.0.2
           body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
-            release-assets/NEMESIS-v1.0.1-32bit-*.apk
+            artifacts/*/NEMESIS-v1.0.3-32bit-*.apk
