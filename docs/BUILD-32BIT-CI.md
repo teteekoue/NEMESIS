@@ -32,7 +32,11 @@ La publication en release est un acte manuel séparé, à la demande du
 propriétaire : le workflow `publish-1.0.0-release.yml` (déclenché par
 création du tag) transfère les artefacts d'un run validé vers la
 release sans reconstruire. Releases publiées : `v1.0.0` (run
-`52251951527`) et `v1.0.1` (run `52375241776`), le 2026-12-28.
+`52251951527`) et `v1.0.1` (run `52375241776`), le 2026-12-28 ;
+`v1.0.2` (run `52548309001`, le 2026-12-29) — étiquette de release
+1.0.2 sur décision du propriétaire, APK internes 1.0.3/code 33
+conservés tels que compilés (aucun rebuild), précision écrite dans
+les notes de la release.
 
 Un `push` sur `main` relance les builds (artefacts du run), sans émulateur.
 Un `push` sur une branche de session `arena/*` lance en plus l'émulateur :
