@@ -124,9 +124,62 @@ def _spec(distro):
     return distro, spec, arch_info
 
 
+def _active_env_file():
+    return Path(_FILES_DIR) / "nemesis-linux" / ".active-env"
+
+
+def get_active_env():
+    """Return device-level persisted execution environment ('alpine', 'debian', 'ssh', 'none', or '')."""
+    if not _FILES_DIR:
+        return ""
+    try:
+        raw = _active_env_file().read_text(encoding="utf-8").strip().lower()
+        return raw if raw in ("alpine", "debian", "ssh", "none") else ""
+    except OSError:
+        return ""
+
+
+def set_active_env(name):
+    """Persist device-level active execution environment so APK updates and account switches preserve it."""
+    if not _FILES_DIR:
+        return
+    clean = str(name or "").strip().lower()
+    if clean not in ("alpine", "debian", "ssh", "none"):
+        clean = "none"
+    try:
+        path = _active_env_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(clean + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def _target_path(distro):
-    _, spec, (arch, _) = _spec(distro)
-    return Path(_FILES_DIR) / "nemesis-linux" / (spec["root"] + "-" + arch)
+    distro, spec, (arch, _) = _spec(distro)
+    base = Path(_FILES_DIR) / "nemesis-linux"
+    exact = base / (spec["root"] + "-" + arch)
+    if _is_ready(exact, spec["version"]):
+        return exact
+    # Preserve any previously installed rootfs for this distro/arch across APK updates or version bumps.
+    try:
+        prefix = distro + "-"
+        suffix = "-" + arch
+        candidates = []
+        if base.is_dir():
+            for child in base.iterdir():
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                name = child.name
+                if name.startswith(prefix) and name.endswith(suffix) and _is_ready(child, spec["version"]):
+                    candidates.append(child)
+        if candidates:
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return candidates[0]
+    except OSError:
+        pass
+    return exact
 
 
 def _marker_matches(parts, version):
@@ -142,6 +195,8 @@ def _is_ready(path, version):
     marker = path / ".nemesis-rootfs-ready"
     shell = path / "bin/sh"
     try:
+        if not (shell.is_file() or shell.is_symlink()):
+            return False
         parts = marker.read_text(encoding="utf-8").strip().rsplit(None, 1)
         return _marker_matches(parts, version) and (shell.is_file() or shell.is_symlink())
     except OSError:
@@ -373,10 +428,18 @@ def status(distro):
                       "error": "Non disponible sur cette architecture", "version": spec["version"]})
     target = _target_path(distro)
     installed = _is_ready(target, spec["version"])
-    actual = _installed_size_cached(target, spec["version"]) if installed else 0
+    installed_version = spec["version"]
+    if installed:
+        try:
+            marker_parts = (target / ".nemesis-rootfs-ready").read_text(encoding="utf-8").strip().rsplit(None, 1)
+            if len(marker_parts) == 2 and marker_parts[0]:
+                installed_version = marker_parts[0]
+        except OSError:
+            pass
+    actual = _installed_size_cached(target, installed_version) if installed else 0
     archive = spec["download_estimate"].get(_ANDROID_ABI, 0)
     tools_download = spec.get("toolchain_download_estimate", {}).get(_ANDROID_ABI, 0)
-    return _data({"success": True, "id": distro, "label": spec["label"], "version": spec["version"],
+    return _data({"success": True, "id": distro, "label": spec["label"], "version": installed_version,
                   "supported": True, "installed": installed, "toolchain_ready": _toolchain_ready(target) if installed else False,
                   "download_bytes": archive + tools_download,
                   "installed_bytes": actual or spec["disk_estimate"].get(_ANDROID_ABI, 0),
@@ -583,7 +646,7 @@ def _proot_env(libs, tmp, extra=None):
 
 
 def _ensure_native_libs():
-    """Copie les bibliothèques PRoot de l'APK vers le dossier de travail."""
+    """Copie atomiquement les bibliothèques PRoot de l'APK vers le dossier de travail."""
     native_dir = Path(_NATIVE_LIB_DIR)
     data_dir = Path(_FILES_DIR) / "nemesis-linux"
     libs = data_dir / "libs"
@@ -595,12 +658,35 @@ def _ensure_native_libs():
         if not source.is_file():
             raise RuntimeError("Bibliothèque PRoot absente: " + name)
         target = libs / ("proot-loader" if name == "libproot-loader.so" else name)
-        if not target.exists() or target.stat().st_size != source.stat().st_size:
-            shutil.copyfile(source, target)
-        os.chmod(target, 0o700 if name in ("libproot.so", "libproot-loader.so") else 0o600)
+        src_stat = source.stat()
+        needs_copy = not target.exists()
+        if not needs_copy:
+            try:
+                tgt_stat = target.stat()
+                needs_copy = (tgt_stat.st_size != src_stat.st_size) or (int(tgt_stat.st_mtime) != int(src_stat.st_mtime))
+            except OSError:
+                needs_copy = True
+        if needs_copy:
+            staged = libs / (target.name + ".tmp")
+            shutil.copyfile(source, staged)
+            os.chmod(staged, 0o700 if name in ("libproot.so", "libproot-loader.so") else 0o600)
+            try:
+                os.utime(staged, (src_stat.st_atime, src_stat.st_mtime))
+            except OSError:
+                pass
+            os.replace(staged, target)
+        else:
+            os.chmod(target, 0o700 if name in ("libproot.so", "libproot-loader.so") else 0o600)
     versioned = libs / "libtalloc.so.2"
-    if not versioned.exists():
+    if not os.path.lexists(str(versioned)):
         os.symlink("libtalloc.so", str(versioned))
+    elif versioned.is_symlink():
+        try:
+            if os.readlink(str(versioned)) != "libtalloc.so":
+                versioned.unlink()
+                os.symlink("libtalloc.so", str(versioned))
+        except OSError:
+            pass
     return libs, tmp
 
 

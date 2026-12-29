@@ -677,16 +677,14 @@ def clear_chat(store, nid):
 # ---- Studio Artifact Generation ------------------------------------------------
 
 ARTIFACT_CATALOG = {
-    'audio_overview': ('Résumé audio', 'Podcast à 2 voix naturelles', 'json_audio'),
     'video_explainer': ('Vidéo faceless', 'Vidéo MP4 + voix off synchro', 'json_video'),
-    'presentation': ('Présentation', 'Diaporama assertif & schémas', 'json_slides'),
-    'infographic': ('Infographie SVG', 'Synthèse visuelle éditoriale', 'html'),
-    'quiz': ('Quiz interactif', 'QCM diagnostiques équilibrés', 'json_quiz'),
-    'flashcards': ('Fiches de révision', 'Cartes atomiques mémo active', 'json_flashcards'),
-    'mindmap': ('Arbre de liaison', 'Carte mentale hiérarchique', 'json_mindmap'),
-    'summary_table': ('Tableau de synthèse', 'Comparatif structuré', 'json_table'),
+    'presentation': ('Présentation', 'Diaporama assertif & export PDF', 'json_slides'),
+    'infographic': ('Infographie', 'Synthèse visuelle · export PDF', 'html'),
+    'quiz': ('Quiz interactif', 'QCM diagnostiques · export PDF', 'json_quiz'),
+    'flashcards': ('Fiches de révision', 'Cartes atomiques · export PDF', 'json_flashcards'),
+    'mindmap': ('Arbre de liaison', 'Carte mentale · export PDF', 'json_mindmap'),
+    'summary_table': ('Tableau de synthèse', 'Export Excel (.xlsx) & PDF', 'json_table'),
     'study_guide': ('Guide & rapport', 'Fiche complète, glossaire & FAQ', 'markdown'),
-    'timeline': ('Frise chronologique', 'Progression causale & étapes', 'json_timeline'),
 }
 
 
@@ -1300,9 +1298,7 @@ def generate_artifact(store, nid, kind, options_json, engine_cfg_json, job_id=''
             set_progress(jid, 'save', 'Contenu récupéré — finalisation…', pct=68, status='running', store=store)
         else:
             set_progress(jid, 'creator', f'Rédaction & conception : {label.lower()}…', pct=48, status='running', store=store)
-            if kind == 'audio_overview':
-                payload = _generate_audio_overview(nb['title'], src_text, plan, custom_prompt, engine_cfg_json, cancel_event=ev, on_retry=on_retry)
-            elif kind == 'video_explainer':
+            if kind == 'video_explainer':
                 payload = _generate_video_explainer(nb['title'], src_text, plan, custom_prompt, engine_cfg_json, cancel_event=ev, on_retry=on_retry)
             elif kind == 'presentation':
                 payload = _generate_presentation(nb['title'], src_text, plan, custom_prompt, engine_cfg_json, cancel_event=ev, on_retry=on_retry)
@@ -1316,33 +1312,27 @@ def generate_artifact(store, nid, kind, options_json, engine_cfg_json, job_id=''
                 payload = _generate_mindmap(nb['title'], src_text, plan, custom_prompt, engine_cfg_json, cancel_event=ev, on_retry=on_retry)
             elif kind == 'summary_table':
                 payload = _generate_summary_table(nb['title'], src_text, plan, custom_prompt, engine_cfg_json, cancel_event=ev, on_retry=on_retry)
-            elif kind == 'timeline':
-                payload = _generate_timeline(nb['title'], src_text, plan, custom_prompt, engine_cfg_json, cancel_event=ev, on_retry=on_retry)
             else:
                 payload = _generate_study_guide(nb['title'], src_text, plan, custom_prompt, engine_cfg_json, cancel_event=ev, on_retry=on_retry)
             with _db_conn(store) as db:
                 db.execute('UPDATE studio_jobs SET payload_json=?, progress_pct=68, updated=? WHERE id=?', (_data(payload), time.time(), jid))
 
-        if kind == 'audio_overview':
-            subtitle = payload.get('duration_hint') or default_sub
-        elif kind == 'video_explainer':
+        if kind == 'video_explainer':
             subtitle = f'Rendu MP4 · {len(payload.get("scenes", []))} scènes'
         elif kind == 'presentation':
-            subtitle = f'{len(payload.get("slides", []))} diapositives'
+            subtitle = f'{len(payload.get("slides", []))} diapositives · PDF'
         elif kind == 'infographic':
-            subtitle = 'Infographie SVG interactive'
+            subtitle = 'Infographie · export PDF'
         elif kind == 'quiz':
-            subtitle = f'{len(payload.get("questions", []))} questions'
+            subtitle = f'{len(payload.get("questions", []))} questions · PDF'
         elif kind == 'flashcards':
-            subtitle = f'{len(payload.get("cards", []))} cartes'
+            subtitle = f'{len(payload.get("cards", []))} cartes · PDF'
         elif kind == 'mindmap':
-            subtitle = 'Arbre de liaison interactif'
+            subtitle = 'Arbre de liaison · PDF'
         elif kind == 'summary_table':
-            subtitle = f'{len(payload.get("rows", []))} lignes · {len(payload.get("columns", []))} colonnes'
-        elif kind == 'timeline':
-            subtitle = f'{len(payload.get("events", []))} étapes'
+            subtitle = f'{len(payload.get("rows", []))} lignes · Excel & PDF'
         else:
-            subtitle = 'Guide, glossaire & FAQ'
+            subtitle = 'Guide, glossaire & FAQ · PDF'
 
         title = str(payload.get('title') or f'{label} · {nb["title"]}').strip()[:140]
         aid = saved_artifact_id or ('art_' + uuid.uuid4().hex[:12])

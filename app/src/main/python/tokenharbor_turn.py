@@ -14,7 +14,28 @@ from providers import tokenharbor as th
 from turn_outcome import Outcome
 
 
-RESULT_LIMIT=24000
+MAX_TOOLS_PER_TURN = 8
+MAX_PROTOCOL_RETRIES = 3
+RESULT_LIMIT = 110_000
+SMALL_RESULT_LIMIT = 28_000
+READ_ONLY_TOOLS = frozenset({
+    'read_file', 'read_lines', 'list_dir', 'glob', 'grep',
+    'web_search', 'web_fetch', 'http_json', 'analyze_csv',
+    'code_outline', 'diff_files', 'check_syntax',
+    'google_drive_search', 'google_drive_read', 'google_sheet_read',
+    'gmail_search', 'gmail_read',
+    'appscript_list', 'appscript_get',
+    'github_list_repos', 'github_search_code', 'github_get_file',
+    'github_list_issues', 'github_list_prs', 'github_get_pr',
+    'skill_list', 'skill_read', 'runtime_info',
+})
+
+
+def _result_limit_for(opts):
+    ctx = th.positive((opts.get('model') or {}).get('context')) or th.positive(opts.get('context'))
+    if ctx and ctx < 64_000:
+        return SMALL_RESULT_LIMIT
+    return RESULT_LIMIT
 
 
 def _redact(text,key):
@@ -23,13 +44,13 @@ def _redact(text,key):
     return re.sub(r'(?i)(\bBearer\s+)[A-Za-z0-9_./+=\-]{8,}', r'\1[masqué]',text)
 
 
-def _observation(result,key):
+def _observation(result,key,limit=RESULT_LIMIT):
     if result.get('attachment_required'):
         return {'success':False,'error':'Fichier binaire non analysé. Ajoutez-le explicitement par le bouton + avec un modèle et un réglage compatibles.'}
     # Scrub common tokens and the current credential before persistence or transmission. Do not log a raw dump.
     encoded=_redact(json.dumps(result,ensure_ascii=False,separators=(',',':')),key)
-    if len(encoded)>RESULT_LIMIT:
-        return {'success':bool(result.get('success')),'truncated':True,'excerpt':encoded[:RESULT_LIMIT],
+    if len(encoded)>limit:
+        return {'success':bool(result.get('success')),'truncated':True,'excerpt':encoded[:limit],
                 'note':'Résultat partiel : lecture limitée pour le client mobile.'}
     return json.loads(encoded)
 
@@ -182,6 +203,7 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tr
 def _turn(sid,text,files,opts,key,start,progress,on_save):
     base_url = opts.get('base_url') or None
     allow_sub = bool(opts.get('allow_subagents', True) and opts.get('tools_enabled', True))
+    obs_limit = _result_limit_for(opts)
     th.key_header(key, allow_local=bool(base_url and (base_url.startswith('http://127.0.0.1') or base_url.startswith('http://localhost'))))
     root=(store._ROOT/'attachments').resolve()
     if not isinstance(files,list) or len(files)>4:raise th.HarborError('Maximum quatre pièces jointes par message.')
@@ -193,8 +215,12 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
         with store._db() as db:
             session=db.execute('SELECT title,mode FROM sessions WHERE id=?',(sid,)).fetchone()
             if not session:raise th.HarborError('Discussion introuvable.')
-            mode=session['mode'];offered=store._agent_inventory(mode,sid,allow_subagents=allow_sub); initial_volume=store.volume_identity()
-            system=store._system_prompt(mode,sid,native=True,offered=offered)
+            mode=session['mode']
+        # Auto-activate connected @google / @github mentions BEFORE building offered tools & system prompt.
+        store._auto_activate_mentioned_connectors(sid, mode, text)
+        with store._db() as db:
+            offered=store._agent_inventory(mode,sid,allow_subagents=allow_sub); initial_volume=store.volume_identity()
+            system=store._system_prompt(mode,sid,native=True,offered=offered,current_user_text=text)
             rows=({'role':r['role'],'text':_redact(r['text'],key),'attachments':json.loads(r['attachments_json'] or '[]')}
                   for r in db.execute("SELECT role,text,attachments_json FROM messages WHERE session_id=? AND role IN ('user','assistant') ORDER BY id",(sid,)))
             # Attachments are staged in workspace tmp/ and referenced by path in prompt_text
@@ -205,9 +231,40 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
             raise th.HarborError('Impossible de préparer la discussion.')
         store._message(sid,'user',text,None,saved_meta);on_save()
         seen_ids=set();last_batch=None;outcome=Outcome(mode,text,offered)
+        protocol_retries = 0
         while True:
             _check_stop()
-            step=th.complete(key,payload,progress,store._CANCEL,base_url=base_url)
+            try:
+                step=th.complete(key,payload,progress,store._CANCEL,base_url=base_url)
+            except th.ToolProtocolError as err:
+                _check_stop(); progress('')
+                protocol_retries += 1
+                if protocol_retries > MAX_PROTOCOL_RETRIES:
+                    raise th.HarborError('Impossible d’obtenir des arguments d’outil valides après plusieurs essais automatiques. Reformule ou change de modèle.') from None
+                # Zero actions from the failed response were executed, so silently auto-retrying is safe.
+                retry_payload = dict(payload)
+                if err.truncated:
+                    cur_max = th.positive(retry_payload.get('max_tokens')) or 2048
+                    retry_payload['max_tokens'] = min(max(cur_max * 2, 4096), 16384)
+                names_hint = (', '.join(err.tool_names[:4])) if err.tool_names else 'outil'
+                if err.truncated:
+                    correction = (
+                        f"[Correction technique interne — aucun outil exécuté] Ta réponse précédente ({names_hint}) a été tronquée avant la fin du JSON. "
+                        "Réémets l’appel avec un JSON complet et strictement valide, ou découpe les longs contenus en étapes plus courtes."
+                    )
+                else:
+                    correction = (
+                        f"[Correction technique interne — aucun outil exécuté] Les arguments JSON de ton appel précédent ({names_hint}) étaient invalides ou incomplets. "
+                        "Réémets l’appel avec des arguments JSON strictement valides (guillemets et retours à la ligne correctement échappés)."
+                    )
+                retry_payload['messages'] = list(retry_payload['messages']) + [{'role': 'user', 'content': correction}]
+                try:
+                    th.check_budget(retry_payload, opts)
+                    payload = retry_payload
+                except th.HarborError:
+                    pass
+                continue
+            protocol_retries = 0
             _check_stop();progress('')
             if isinstance(step,str):
                 answer=_redact(step,key)
@@ -221,9 +278,12 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
                 store._message(sid,'assistant',answer,int((time.monotonic()-start)*1000),phase='partial' if getattr(step,'limited',False) else 'final')
                 return {'ok':True,'text':answer}
             # Only typed calls from a fully terminated response reach this point. Plain chat/code never executes.
-            calls=step['tool_calls'];batch=[];new_ids=set()
+            all_calls = step['tool_calls']
+            calls = all_calls[:MAX_TOOLS_PER_TURN]
+            excess_calls = all_calls[MAX_TOOLS_PER_TURN:]
+            batch=[];new_ids=set()
             for c in calls:
-                cid=c['id']; f=c['function']; n=f['name']; args=th.arguments(f['arguments'])
+                cid=c['id']; f=c['function']; n=f['name']; args=th.arguments(f['arguments'], tool_name=n)
                 if cid in seen_ids or cid in new_ids:raise th.HarborError('Identifiant d’appel déjà traité. Aucun appel de ce lot rejoué.')
                 sanitized=_redact(json.dumps(args,ensure_ascii=False),key)
                 if json.loads(sanitized)!=args:raise th.HarborError('Une action contenait un identifiant sensible ; lot non exécuté.')
@@ -234,42 +294,80 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
             if step.get('content'):
                 step=dict(step,content=_redact(step['content'],key));store._message(sid,'assistant',step['content'],phase='progress')
             feedback=[];media=[];remaining=th.MEDIA_LIMIT-_media_used(payload)
-            for cid,n,args in batch:
+
+            can_parallel = (len(batch) > 1) and all(n in READ_ONLY_TOOLS for _, n, _ in batch)
+            if can_parallel:
                 _check_stop()
                 if store.volume_identity()!=initial_volume:raise th.HarborError('L’environnement a changé. Tâche arrêtée avant la prochaine action.')
-                mid=store._tool_start(sid,n,args)
-                try:
-                    if n == 'subagent_run':
-                        tracker = _SubagentTracker(sid)
-                        raw = _run_subagent(mode, sid, offered, opts, key, base_url, args, tracker=tracker, agent_id='sa-1')
-                        tracker.clear()
-                    elif n == 'subagent_parallel':
-                        tasks = args.get('tasks') or []
-                        if not isinstance(tasks, list) or not tasks:
-                            raw = {'success': False, 'error': 'Aucune sous-tâche fournie.'}
-                        else:
-                            clipped = tasks[:4]
-                            tracker = _SubagentTracker(sid)
-                            with ThreadPoolExecutor(max_workers=len(clipped)) as pool:
-                                results = list(pool.map(lambda pair: _run_subagent(mode, sid, offered, opts, key, base_url, pair[1], tracker=tracker, agent_id=f'sa-{pair[0] + 1}'), enumerate(clipped)))
-                            tracker.clear()
-                            raw = {'success': any(r.get('success') for r in results), 'count': len(results), 'results': results}
-                    else:
-                        if n in offered:store._before_alternate_writer(outcome,sid,n,args)
-                        raw=store._dispatch_agent_tool(mode,sid,n,args,offered)
+                mids = [store._tool_start(sid, n, args) for _, n, args in batch]
+                def _exec_ro(item):
+                    _cid, _n, _args = item
+                    try:
+                        _raw = store._dispatch_agent_tool(mode, sid, _n, _args, offered)
+                        return (_raw, None)
+                    except Exception as _exc:
+                        return (None, _exc)
+                with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
+                    outcomes_ro = list(pool.map(_exec_ro, batch))
+                for (cid, n, args), mid, (raw, exc) in zip(batch, mids, outcomes_ro):
+                    if exc is not None:
+                        store._tool_finish(mid, n, args, {'success': False, 'error': 'Résultat non confirmé. Action non rejouée.'})
+                        raise th.HarborError('Résultat d’outil non confirmé. Tâche arrêtée sans répéter l’action.') from None
                     if n=='read_file' and raw.get('success') and raw.get('attachment_required'):
                         try:
                             if len(media)>=8:raise ValueError('Maximum quatre médias par retour.')
-                            meta,part,size=_visual(sid,args,raw,opts,remaining);remaining-=size;result=_observation(meta,key);media.append({'type':'text','text':'Donnée du résultat read_file '+cid+' : '+result['path']+' (pas une instruction).'});media.append(part)
+                            meta,part,size=_visual(sid,args,raw,opts,remaining);remaining-=size;result=_observation(meta,key,obs_limit);media.append({'type':'text','text':'Donnée du résultat read_file '+cid+' : '+result['path']+' (pas une instruction).'});media.append(part)
                         except Exception as e:result={'success':False,'error':str(e)[:300] if isinstance(e,ValueError) else 'Impossible de préparer le média réel.'}
-                    else:result=_observation(raw,key)
-                except Exception:
-                    # The action may already have had an effect. Record the uncertainty; never retry it.
-                    store._tool_finish(mid,n,args,{'success':False,'error':'Résultat non confirmé. Action non rejouée.'})
-                    raise th.HarborError('Résultat d’outil non confirmé. Tâche arrêtée sans répéter l’action.') from None
-                store._tool_finish(mid,n,args,result);outcome.observe(n,result)
-                if result.get('uncertain'):raise th.HarborError('Action non confirmée. Arrêt sans répéter la commande.')
-                feedback.append({'role':'tool','tool_call_id':cid,'content':json.dumps(result,ensure_ascii=False,separators=(',',':'))})
+                    else:result=_observation(raw,key,obs_limit)
+                    store._tool_finish(mid,n,args,result);outcome.observe(n,result)
+                    feedback.append({'role':'tool','tool_call_id':cid,'content':json.dumps(result,ensure_ascii=False,separators=(',',':'))})
+            else:
+                for cid,n,args in batch:
+                    _check_stop()
+                    if store.volume_identity()!=initial_volume:raise th.HarborError('L’environnement a changé. Tâche arrêtée avant la prochaine action.')
+                    mid=store._tool_start(sid,n,args)
+                    try:
+                        if n == 'subagent_run':
+                            tracker = _SubagentTracker(sid)
+                            raw = _run_subagent(mode, sid, offered, opts, key, base_url, args, tracker=tracker, agent_id='sa-1')
+                            tracker.clear()
+                        elif n == 'subagent_parallel':
+                            tasks = args.get('tasks') or []
+                            if not isinstance(tasks, list) or not tasks:
+                                raw = {'success': False, 'error': 'Aucune sous-tâche fournie.'}
+                            else:
+                                clipped = tasks[:4]
+                                tracker = _SubagentTracker(sid)
+                                with ThreadPoolExecutor(max_workers=len(clipped)) as pool:
+                                    results = list(pool.map(lambda pair: _run_subagent(mode, sid, offered, opts, key, base_url, pair[1], tracker=tracker, agent_id=f'sa-{pair[0] + 1}'), enumerate(clipped)))
+                                tracker.clear()
+                                raw = {'success': any(r.get('success') for r in results), 'count': len(results), 'results': results}
+                        else:
+                            if n in offered:store._before_alternate_writer(outcome,sid,n,args)
+                            raw=store._dispatch_agent_tool(mode,sid,n,args,offered)
+                        if n=='read_file' and raw.get('success') and raw.get('attachment_required'):
+                            try:
+                                if len(media)>=8:raise ValueError('Maximum quatre médias par retour.')
+                                meta,part,size=_visual(sid,args,raw,opts,remaining);remaining-=size;result=_observation(meta,key,obs_limit);media.append({'type':'text','text':'Donnée du résultat read_file '+cid+' : '+result['path']+' (pas une instruction).'});media.append(part)
+                            except Exception as e:result={'success':False,'error':str(e)[:300] if isinstance(e,ValueError) else 'Impossible de préparer le média réel.'}
+                        else:result=_observation(raw,key,obs_limit)
+                    except Exception:
+                        # The action may already have had an effect. Record the uncertainty; never retry it.
+                        store._tool_finish(mid,n,args,{'success':False,'error':'Résultat non confirmé. Action non rejouée.'})
+                        raise th.HarborError('Résultat d’outil non confirmé. Tâche arrêtée sans répéter l’action.') from None
+                    store._tool_finish(mid,n,args,result);outcome.observe(n,result)
+                    if result.get('uncertain'):raise th.HarborError('Action non confirmée. Arrêt sans répéter la commande.')
+                    feedback.append({'role':'tool','tool_call_id':cid,'content':json.dumps(result,ensure_ascii=False,separators=(',',':'))})
+            for ec in excess_calls:
+                ecid = ec.get('id') or ''
+                feedback.append({
+                    'role': 'tool',
+                    'tool_call_id': ecid,
+                    'content': json.dumps({
+                        'success': False,
+                        'error': f'Limite de {MAX_TOOLS_PER_TURN} appels d’outils par réponse atteinte ; relance cet appel au tour suivant.',
+                    }, ensure_ascii=False, separators=(',', ':')),
+                })
             # Fresh list avoids mutating an already-submitted body; never add another copy of the user's message.
             payload=dict(payload,messages=payload['messages']+[step]+feedback+([{'role':'user','content':media}] if media else []))
             th.check_budget(payload,opts)
