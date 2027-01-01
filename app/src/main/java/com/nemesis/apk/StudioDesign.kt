@@ -28,6 +28,7 @@ import kotlin.math.sin
 internal object StudioDesign {
     private const val PREFS = "nemesis_ui_prefs"
     private const val KEY_DARK = "dark_mode"
+    private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_SERIF_RESPONSES = "serif_responses"
     private const val KEY_USER_NAME = "profile_name"
     private const val KEY_USER_ROLE = "profile_role"
@@ -35,6 +36,8 @@ internal object StudioDesign {
     private const val KEY_USER_STYLE = "profile_style"
 
     var isDark: Boolean = false
+        private set
+    var themeMode: String = "light"
         private set
     var serifResponses: Boolean = true
         private set
@@ -105,12 +108,23 @@ internal object StudioDesign {
     fun reloadForScope(context: Context, scope: String) {
         AccountScope.migrateLegacyPrefsOnce(context, PREFS, scope)
         val p = prefs(context, scope)
-        isDark = p.getBoolean(KEY_DARK, isDark)
+        val savedMode = p.getString(KEY_THEME_MODE, null)
+        themeMode = when (savedMode) {
+            "dark", "light", "system" -> savedMode
+            else -> if (p.getBoolean(KEY_DARK, isDark)) "dark" else "light"
+        }
+        isDark = resolveIsDark(context, themeMode)
         serifResponses = p.getBoolean(KEY_SERIF_RESPONSES, true)
         userName = p.getString(KEY_USER_NAME, "")?.trim().orEmpty()
         userRole = p.getString(KEY_USER_ROLE, "")?.trim().orEmpty()
         userBio = p.getString(KEY_USER_BIO, "")?.trim().orEmpty()
         responseStyle = p.getString(KEY_USER_STYLE, "balanced")?.trim().orEmpty().ifBlank { "balanced" }
+    }
+
+    private fun resolveIsDark(context: Context, mode: String): Boolean = when (mode) {
+        "dark" -> true
+        "system" -> (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+        else -> false
     }
 
     private fun loadFont(context: Context, resId: Int, fallback: Typeface): Typeface {
@@ -121,9 +135,18 @@ internal object StudioDesign {
         }
     }
 
+    fun setThemeMode(context: Context, mode: String) {
+        val clean = if (mode in setOf("light", "dark", "system")) mode else "light"
+        themeMode = clean
+        isDark = resolveIsDark(context, clean)
+        prefs(context).edit()
+            .putString(KEY_THEME_MODE, clean)
+            .putBoolean(KEY_DARK, isDark)
+            .apply()
+    }
+
     fun setDarkMode(context: Context, dark: Boolean) {
-        isDark = dark
-        prefs(context).edit().putBoolean(KEY_DARK, dark).apply()
+        setThemeMode(context, if (dark) "dark" else "light")
     }
 
     fun setSerifResponses(context: Context, enabled: Boolean) {

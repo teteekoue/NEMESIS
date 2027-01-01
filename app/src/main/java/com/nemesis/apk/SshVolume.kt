@@ -27,24 +27,30 @@ object SshVolume {
     private fun scratch(path:String):File {val f=File(path);val base=SshBridge.transferDirectory();require(!java.nio.file.Files.isSymbolicLink(f.toPath()) && f.isFile && java.nio.file.Files.isSameFile(f.parentFile.toPath(),base.toPath())){"Tampon de transfert invalide"};return f}
     /** An installed custom skill remains on the selected SSH host, never a local workspace. */
     @JvmStatic fun installSkill(local:String,name:String):String {
-        var conn:com.jcraft.jsch.Session?=null;var channel:ChannelSftp?=null
         return try{require(Regex("[A-Za-z0-9][A-Za-z0-9_.-]*").matches(name));val f=File(local).canonicalFile;require(f.name==name && f.parentFile.name.startsWith("skill-") && java.nio.file.Files.isSameFile(f.parentFile.parentFile.toPath(),SshBridge.transferDirectory().toPath()) && File(f,"SKILL.md").isFile)
-            conn=SshBridge.connect();val s=conn.openChannel("sftp") as ChannelSftp;channel=s;s.connect(12_000);var dir=s.home.trimEnd('/');for(part in listOf(".nemesis","skills")){dir+="/$part";if(attrs(s,dir)==null)s.mkdir(dir);require(attrs(s,dir)?.let{it.isDir&&!it.isLink}==true)};val dest="$dir/$name";require(attrs(s,dest)==null){"Ce skill existe déjà sur SSH"};val tmp="$dir/.install-${UUID.randomUUID()}";s.mkdir(tmp)
-            val staged=mutableListOf<Pair<String,Boolean>>()
-            try{f.walkTopDown().drop(1).forEach{item->require(!java.nio.file.Files.isSymbolicLink(item.toPath()) && item.canonicalFile.toPath().startsWith(f.toPath()));val path=tmp+"/"+item.relativeTo(f).invariantSeparatorsPath;if(item.isDirectory){s.mkdir(path);staged.add(path to true)}else if(item.isFile){staged.add(path to false);item.inputStream().use{s.put(it,literal(path))}}};require(attrs(s,dest)==null);s.rename(literal(tmp),literal(dest))}catch(e:Exception){staged.asReversed().forEach{(p,d)->try{if(d)s.rmdir(literal(p))else s.rm(literal(p))}catch(_:Exception){}};try{s.rmdir(literal(tmp))}catch(_:Exception){};throw e}
-            JSONObject().put("success",true).put("remote_path",dest).toString()
-        }catch(e:Exception){JSONObject().put("success",false).put("error",e.message?:"Installation distante impossible").toString()}finally{channel?.disconnect();conn?.disconnect()}
+            SshBridge.withPooledSession { conn ->
+                var channel:ChannelSftp?=null
+                try {
+                    val s=conn.openChannel("sftp") as ChannelSftp;channel=s;s.connect(12_000);var dir=s.home.trimEnd('/');for(part in listOf(".nemesis","skills")){dir+="/$part";if(attrs(s,dir)==null)s.mkdir(dir);require(attrs(s,dir)?.let{it.isDir&&!it.isLink}==true)};val dest="$dir/$name";require(attrs(s,dest)==null){"Ce skill existe déjà sur SSH"};val tmp="$dir/.install-${UUID.randomUUID()}";s.mkdir(tmp)
+                    val staged=mutableListOf<Pair<String,Boolean>>()
+                    try{f.walkTopDown().drop(1).forEach{item->require(!java.nio.file.Files.isSymbolicLink(item.toPath()) && item.canonicalFile.toPath().startsWith(f.toPath()));val path=tmp+"/"+item.relativeTo(f).invariantSeparatorsPath;if(item.isDirectory){s.mkdir(path);staged.add(path to true)}else if(item.isFile){staged.add(path to false);item.inputStream().use{s.put(it,literal(path))}}};require(attrs(s,dest)==null);s.rename(literal(tmp),literal(dest))}catch(e:Exception){staged.asReversed().forEach{(p,d)->try{if(d)s.rmdir(literal(p))else s.rm(literal(p))}catch(_:Exception){}};try{s.rmdir(literal(tmp))}catch(_:Exception){};throw e}
+                    JSONObject().put("success",true).put("remote_path",dest).toString()
+                } finally { channel?.disconnect() }
+            }
+        }catch(e:Exception){JSONObject().put("success",false).put("error",e.message?:"Installation distante impossible").toString()}
     }
     @JvmStatic fun call(slot:String,operation:String,payload:String):String {
-        var conn:com.jcraft.jsch.Session?=null;var channel:ChannelSftp?=null
         return try {
-            require(slotId.matches(slot)){"Workspace SSH invalide"};val a=JSONObject(payload);conn=SshBridge.connect();conn.timeout=25_000
-            val s=conn.openChannel("sftp") as ChannelSftp;channel=s;s.connect(12_000)
+            require(slotId.matches(slot)){"Workspace SSH invalide"};val a=JSONObject(payload)
+            SshBridge.withPooledSession { conn ->
+                var channel:ChannelSftp?=null
+                try {
+                    val s=conn.openChannel("sftp") as ChannelSftp;channel=s;s.connect(12_000)
             var root=s.home.trimEnd('/');val make=operation in setOf("write_file","import","download_file")
             fun directoryAt(p:String,create:Boolean):Boolean {val st=attrs(s,p);if(st==null){if(!create)return false;try{s.mkdir(p)}catch(e:SftpException){if(attrs(s,p)?.isDir!=true)throw e}};val d=attrs(s,p);require(d!=null && d.isDir && !d.isLink){"Dossier Linux invalide"};return true}
             var exists=true;for(bit in listOf(".nemesis","workspaces",slot)){root+="/$bit";if(exists)exists=directoryAt(root,make)}
             val res=JSONObject().put("success",true)
-            if(!exists){require(operation in setOf("list","list_dir","glob","grep")){"Workspace distant introuvable"};return res.put("files",JSONArray()).put("entries",JSONArray()).put("matches",JSONArray()).toString()}
+            if(!exists){require(operation in setOf("list","list_dir","glob","grep")){"Workspace distant introuvable"};return@withPooledSession res.put("files",JSONArray()).put("entries",JSONArray()).put("matches",JSONArray()).toString()}
             fun path(value:String,parent:Boolean=false):String {val pieces=parts(value);var f=root;for((i,bit) in pieces.withIndex()){f+="/$bit";if(i<pieces.lastIndex){require(directoryAt(f,parent)){"Dossier introuvable"}}else require(attrs(s,f)?.isLink!=true){"Lien symbolique interdit"}};return f}
             val relative=a.optString("path",".");val target=path(relative,make);val stat=attrs(s,target)
             fun regular(){require(stat!=null && stat.isReg && !stat.isLink){"Fichier Linux introuvable"}}
@@ -75,7 +81,9 @@ object SshVolume {
                 "rmdir_if_empty"->{require(target!=root && relative=="tmp");if(stat!=null && stat.isDir && !stat.isLink){val entries=s.ls(literal(target)).filterIsInstance<ChannelSftp.LsEntry>().filter{it.filename!="."&&it.filename!=".."};if(entries.isEmpty())s.rmdir(literal(target))};res.put("path",relative)}
                 "download_file"->{require(target!=root && (stat==null||stat.isReg));val raw=a.getString("remote_path");require(raw.startsWith('/') && raw.none{it.code<32} && !raw.split('/').contains(".."));val src=if(raw.startsWith("/workspace/"))path(raw.removePrefix("/workspace/"))else raw;val st=attrs(s,src);require(st!=null && st.isReg && !st.isLink && st.size<=100*MB){"Source distante invalide ou trop volumineuse"};if(src!=target){val writer=conn.openChannel("sftp") as ChannelSftp;try{writer.connect(12_000);s.get(literal(src)).use{input->writer.put(literal(target)).use{out->require(limited(input,out,100*MB)==st.size){"Transfert incomplet"}}}}finally{writer.disconnect()}};res.put("path",relative)}
                 else->error("Opération SFTP inconnue")
-            };res.toString()
-        }catch(e:Exception){JSONObject().put("success",false).put("error","Volume SSH : "+(e.message?:e.javaClass.simpleName).take(220)).toString()}finally{channel?.disconnect();conn?.disconnect()}
+                    };res.toString()
+                } finally { channel?.disconnect() }
+            }
+        }catch(e:Exception){JSONObject().put("success",false).put("error","Volume SSH : "+(e.message?:e.javaClass.simpleName).take(220)).toString()}
     }
 }
