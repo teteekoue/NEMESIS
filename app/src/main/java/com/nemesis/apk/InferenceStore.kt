@@ -221,7 +221,7 @@ internal object InferenceStore {
         model: String,
         apiKey: String?,
         temperature: Double = 0.2,
-        maxTokens: Int = 4096,
+        maxTokens: Int = 12288,
         contextLength: Int = 128000,
         topP: Double = 0.9,
         toolsEnabled: Boolean = true,
@@ -357,7 +357,7 @@ internal object InferenceStore {
                     .put("provider_id", id)
                     .put("base_url", p.optString("base_url"))
                     .put("temperature", p.optDouble("temperature", 0.2))
-                    .put("output", p.optInt("max_tokens", 4096))
+                    .put("output", p.optInt("max_tokens", 12288))
                     .put("context", p.optInt("context_length", 128000))
                     .put("top_p", p.optDouble("top_p", 0.9))
                     .put("tools_enabled", p.optBoolean("tools_enabled", true))

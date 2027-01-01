@@ -162,3 +162,84 @@ def validate(specs, name, args):
         if type(v) not in types[p['type']] or ('enum' in p and v not in p['enum']):
             return 'Valeur de paramètre non autorisée : '+k
     return ''
+
+
+import re as _re
+
+_SCOPE_GOOGLE_RE = _re.compile(
+    r"(?i)(@google\b|\bgoogle\b|\bdrive\b|\bgmail\b|\be-?mail\b|\bcourriel\b|\bbo[iî]te\s+(?:de\s+r[eé]ception|mail)\b|"
+    r"\bbrouillon\b|\bdocs?\b|\bsheets?\b|\btableur\s+google\b|\bapps?\s*script\b|\bworkspace\b|\bpartage[rz]?\s+(?:le|ce|un)\s+fichier\b)"
+)
+_SCOPE_GITHUB_RE = _re.compile(
+    r"(?i)(@github\b|\bgithub\b|\brepo(?:sitory|s)?\b|\bd[eé]p[oô]t\b|\bpull\s+request\b|\bissues?\b|\bpr\s*#?\d+\b|\b[a-z0-9_.-]+/[a-z0-9_.-]+\b)"
+)
+_SCOPE_ANDROID_RE = _re.compile(
+    r"(?i)(\bandroid\b|\bt[eé]l[eé]phone\b|\b[eé]cran\b|\bclique[rz]?\b|\bappui(?:e|er|ez)?\b|\btap\b|\bscroll\b|\bd[eé]file\b|"
+    r"\bwhatsapp\b|\bchrome\b|\byoutube\b|\binstagram\b|\btelegram\b|\bparam[eè]tres\b|\br[eé]glages\b|\bouvr(?:e|ir|ez)\s+(?:l['’]|une\s+)?app\b|"
+    r"\blance[rz]?\s+(?:l['’]|une\s+)?app\b|\bnotif(?:ication)?s?\b|\bcomputer\s*use\b)"
+)
+_SCOPE_AUTO_RE = _re.compile(
+    r"(?i)(\brappel(?:s|e|er|ez)?\b|\balarme\b|\bplanifi(?:e|er|ez)\b|\bprogramm(?:e|er|ez)\b|\bautomatis\w*\b|"
+    r"\bchaque\s+(?:jour|semaine|matin|soir)\b|\btous\s+les\s+jours\b|\bschedule\b|\bremind\w*\b|\bcron\b|\bminuteur\b|\bquelle\s+heure\b)"
+)
+_SCOPE_OFFICE_RE = _re.compile(
+    r"(?i)(\bpdf\b|\bdocx\b|\bword\b|\bxlsx\b|\bexcel\b|\bclasseur\b|\btableur\b|\bfacture\b|\bdevis\b|\battestation\b|\bcv\b|\brapport\s+(?:pdf|word|excel)\b)"
+)
+_SCOPE_MCP_RE = _re.compile(r"(?i)(\bmcp\b|\bserveur\s+(?:mcp|externe|distant)\b)")
+_SCOPE_SKILL_RE = _re.compile(r"(?i)(\bskills?\b|\bcomp[eé]tences?\b)")
+_SCOPE_SUBAGENT_RE = _re.compile(
+    r"(?i)(\bsous-?agents?\b|\bsubagents?\b|\ben\s+parall[eè]le\b|\baudit\s+complet\b|\banalyse\s+approfondie\b|"
+    r"\brecherche\s+(?:crois[eé]e|approfondie|compl[eè]te)\b|\bmulti-?(?:source|fichier|volet)\b|\bcompar(?:e|er|aison)\b)"
+)
+_SCOPE_MEM_MGMT_RE = _re.compile(r"(?i)(\bm[eé]moire\b|\bsouvenirs?\b|\boublie\b|\bsupprime\s+(?:la|ce|ma)\s+note\b)")
+_SCOPE_DATA_RE = _re.compile(r"(?i)(\bcsv\b|\bapi\b|\bjson\b|\bhttps?://|\bt[eé]l[eé]charge\w*\b|\bdownload\b|\bruntime\b|\bkernel\b)")
+
+
+def scope_tools(specs, user_text, mode, *, recent_tools=(), has_explicit_google=False, has_explicit_github=False):
+    """Return a lean, intent-scoped subset of authorized tool specs to cut token bloat and sharpen model focus."""
+    if mode not in ('work', 'code') or len(specs) <= 18:
+        return dict(specs)
+    text = str(user_text or '')
+    recent = set(recent_tools or ())
+
+    keep = set()
+    # Core execution, file, planning & web tools
+    keep |= FILES | {
+        'bash', 'background_command', 'read_lines', 'todo', 'scratchpad',
+        'web_search', 'web_fetch',
+        'memory_add', 'memory_update', 'memory_search',
+    }
+    if mode == 'code':
+        keep |= {'check_syntax', 'code_outline', 'diff_files', 'git', 'test_project', 'run_sql_tests',
+                 'web_preview_start', 'web_preview_status', 'web_preview_stop'}
+    # Keep project memory basics inside projects
+    keep |= {'project_memory_add', 'project_memory_search'}
+
+    # Always preserve tools already used in the active session for seamless multi-turn continuity
+    keep |= recent
+
+    # Domain packs unlocked automatically by user intent
+    if has_explicit_google or _SCOPE_GOOGLE_RE.search(text) or any(t.startswith(('google_', 'gmail_', 'appscript_')) for t in recent):
+        keep |= GOOGLE
+    if has_explicit_github or _SCOPE_GITHUB_RE.search(text) or any(t.startswith('github_') for t in recent):
+        keep |= GITHUB
+    if _SCOPE_ANDROID_RE.search(text) or 'android_device' in recent:
+        keep.add('android_device')
+    if _SCOPE_AUTO_RE.search(text) or any(t.startswith('automation_') for t in recent):
+        keep |= AUTO
+    if _SCOPE_OFFICE_RE.search(text) or any(t in recent for t in ('create_pdf', 'create_document', 'create_spreadsheet')):
+        keep |= {'create_pdf', 'create_document', 'create_spreadsheet'}
+    if _SCOPE_MCP_RE.search(text) or any(t.startswith('mcp_') for t in recent):
+        keep |= {'mcp_list', 'mcp_tools', 'mcp_call'}
+    if _SCOPE_SKILL_RE.search(text) or any(t.startswith('skill_') for t in recent):
+        keep |= {'skill_list', 'skill_read', 'skill_install', 'skill_sync'}
+    if _SCOPE_SUBAGENT_RE.search(text) or len(text) > 360 or any(t.startswith('subagent_') for t in recent):
+        keep |= {'subagent_run', 'subagent_parallel'}
+    if _SCOPE_MEM_MGMT_RE.search(text):
+        keep |= MEMORY | PROJECT
+    if _SCOPE_DATA_RE.search(text):
+        keep |= {'analyze_csv', 'download_file', 'http_json', 'runtime_info'}
+
+    scoped = {k: v for k, v in specs.items() if k in keep}
+    return scoped if scoped else dict(specs)
+

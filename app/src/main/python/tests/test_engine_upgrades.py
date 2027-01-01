@@ -41,6 +41,7 @@ if 'certifi' not in sys.modules:
         _cert.where = lambda: ''
         sys.modules['certifi'] = _cert
 
+import agent_capabilities
 import mobile_agent
 import tokenharbor_turn as tt
 from providers import tokenharbor as th
@@ -143,6 +144,93 @@ class EngineUpgradeTests(unittest.TestCase):
         client = mcp_client.McpClient('local_stdio', 'echo {}', 'srv-1')
         self.assertEqual(client.transport, 'local_stdio')
         client.close()
+
+    def test_scope_tools_cuts_bloat_and_auto_unlocks_by_intent(self):
+        full = agent_capabilities.inventory(
+            'work', local=True, ssh=False, public=False, memory=True,
+            project=True, google=True, mcp=True, github=True, allow_subagents=True,
+        )
+        # Video task should stay lean without Google/GitHub/Android/Auto/MCP/Office bloat
+        video_scoped = agent_capabilities.scope_tools(full, 'Crée une vidéo animée bakery en MP4 avec voix off', 'work')
+        self.assertLess(len(video_scoped), len(full) // 2)
+        self.assertIn('bash', video_scoped)
+        self.assertIn('write_file', video_scoped)
+        self.assertIn('memory_add', video_scoped)
+        self.assertNotIn('gmail_search', video_scoped)
+        self.assertNotIn('github_list_repos', video_scoped)
+        self.assertNotIn('android_device', video_scoped)
+        self.assertNotIn('mcp_call', video_scoped)
+        self.assertNotIn('create_pdf', video_scoped)
+
+        # Intent keywords or @mentions auto-unlock Google and GitHub seamlessly
+        google_scoped = agent_capabilities.scope_tools(full, 'Cherche mes derniers emails dans Gmail', 'work')
+        self.assertIn('gmail_search', google_scoped)
+        self.assertIn('google_drive_search', google_scoped)
+
+        mention_scoped = agent_capabilities.scope_tools(full, '@github liste les PR ouvertes', 'work', has_explicit_github=True)
+        self.assertIn('github_list_prs', mention_scoped)
+
+        # Multi-turn continuity keeps previously used domain tools unlocked
+        cont_scoped = agent_capabilities.scope_tools(full, 'Continue maintenant', 'work', recent_tools={'appscript_get'})
+        self.assertIn('appscript_list', cont_scoped)
+        self.assertIn('appscript_get', cont_scoped)
+
+    def test_prompt_cache_sets_three_anthropic_breakpoints_without_mutation(self):
+        payload = {
+            'model': 'anthropic/claude-haiku-4.5',
+            'tools': [
+                {'type': 'function', 'function': {'name': 'bash', 'parameters': {}}},
+                {'type': 'function', 'function': {'name': 'read_file', 'parameters': {}}},
+            ],
+            'messages': [
+                {'role': 'system', 'content': 'S' * 600},
+                {'role': 'user', 'content': 'Fais une vidéo'},
+                {'role': 'assistant', 'content': 'OK je regarde.'},
+                {'role': 'tool', 'tool_call_id': 'c1', 'content': '{"ok":true}'},
+                {'role': 'user', 'content': 'Continue'},
+            ],
+        }
+        cached = th._maybe_prompt_cache(payload)
+        # Breakpoint 1: last tool
+        self.assertEqual(cached['tools'][-1].get('cache_control'), {'type': 'ephemeral'})
+        self.assertNotIn('cache_control', payload['tools'][-1])
+        # Breakpoint 2: system prompt
+        self.assertIsInstance(cached['messages'][0]['content'], list)
+        self.assertEqual(cached['messages'][0]['content'][0].get('cache_control'), {'type': 'ephemeral'})
+        self.assertIsInstance(payload['messages'][0]['content'], str)
+        # Breakpoint 3: rolling second-to-last message
+        self.assertIsInstance(cached['messages'][-2]['content'], list)
+        self.assertEqual(cached['messages'][-2]['content'][0].get('cache_control'), {'type': 'ephemeral'})
+        self.assertIsInstance(payload['messages'][-2]['content'], str)
+
+        # Non-Claude models remain untouched when not explicitly requested
+        other = dict(payload, model='openai/gpt-4o')
+        self.assertIs(th._maybe_prompt_cache(other), other)
+
+    def test_active_background_jobs_parses_json_strings(self):
+        orig_list = mobile_agent.proot_runtime.bg_list
+        orig_logs = mobile_agent.proot_runtime.bg_logs
+        try:
+            mobile_agent.proot_runtime.bg_list = lambda session_id='': json.dumps({
+                'success': True,
+                'jobs': [{'job_id': 'j1', 'command': 'ffmpeg -i in.mp4 out.mp4', 'status': 'running', 'elapsed_s': 12}],
+            })
+            mobile_agent.proot_runtime.bg_logs = lambda job_id, tail_lines=80: json.dumps({
+                'success': True, 'job_id': job_id, 'logs': 'frame=120',
+            })
+            with mobile_agent._BG_CACHE_LOCK:
+                mobile_agent._BG_CACHE.clear()
+            res = json.loads(mobile_agent.active_background_jobs('s1'))
+            self.assertEqual(res['count'], 1)
+            self.assertEqual(res['jobs'][0]['job_id'], 'j1')
+            logs = json.loads(mobile_agent.bg_logs_preview('j1'))
+            self.assertTrue(logs['success'])
+            self.assertEqual(logs['logs'], 'frame=120')
+        finally:
+            mobile_agent.proot_runtime.bg_list = orig_list
+            mobile_agent.proot_runtime.bg_logs = orig_logs
+            with mobile_agent._BG_CACHE_LOCK:
+                mobile_agent._BG_CACHE.clear()
 
 
 if __name__ == '__main__':
