@@ -46,7 +46,7 @@
    statiquement (pureté ABI/ELF/signature, rootfs armhf sur l'hôte) :
    la validation d'exécution ARM32 se fait sur l'appareil réel.
 5. **Livraison = artefacts du run** (`nemesis-32bit-<abi>`) ; le build
-   ne crée jamais de release — la publication (v1.0.0, v1.0.1, v1.0.2, v1.0.3) est un
+   ne crée jamais de release — la publication (v1.0.0, v1.0.1, v1.0.2, v1.0.3, v1.0.4) est un
    transfert manuel d'artefacts validés via
    `publish-1.0.0-release.yml`, sans rebuild, à la demande du
    propriétaire.
