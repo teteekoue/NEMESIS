@@ -221,7 +221,7 @@ internal object InferenceStore {
         model: String,
         apiKey: String?,
         temperature: Double = 0.2,
-        maxTokens: Int = 12288,
+        maxTokens: Int = 16384,
         contextLength: Int = 128000,
         topP: Double = 0.9,
         toolsEnabled: Boolean = true,
@@ -357,7 +357,7 @@ internal object InferenceStore {
                     .put("provider_id", id)
                     .put("base_url", p.optString("base_url"))
                     .put("temperature", p.optDouble("temperature", 0.2))
-                    .put("output", p.optInt("max_tokens", 12288))
+                    .put("output", p.optInt("max_tokens", 16384))
                     .put("context", p.optInt("context_length", 128000))
                     .put("top_p", p.optDouble("top_p", 0.9))
                     .put("tools_enabled", p.optBoolean("tools_enabled", true))
@@ -451,7 +451,7 @@ internal object InferenceStore {
                     .put("base_url", baseUrl)
                     .put("model", model)
                     .put("temperature", item.optDouble("temperature", 0.2).coerceIn(0.0, 2.0))
-                    .put("max_tokens", item.optInt("max_tokens", 4096).coerceIn(64, 131072))
+                    .put("max_tokens", item.optInt("max_tokens", 16384).coerceIn(64, 131072))
                     .put("context_length", item.optInt("context_length", 128000).coerceIn(2048, 2_000_000))
                     .put("top_p", item.optDouble("top_p", 0.9).coerceIn(0.05, 1.0))
                     .put("tools_enabled", item.optBoolean("tools_enabled", true))

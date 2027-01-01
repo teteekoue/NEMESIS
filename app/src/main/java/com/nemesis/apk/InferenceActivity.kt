@@ -544,7 +544,7 @@ class InferenceActivity : Activity() {
             val modelField = styledInput("Ex. gpt-4o-mini, llama-3.3-70b-versatile…", existing?.optString("model").orEmpty())
             val tempField = styledInput("0.2", (existing?.optDouble("temperature", 0.2) ?: 0.2).toString())
             val topPField = styledInput("0.9", (existing?.optDouble("top_p", 0.9) ?: 0.9).toString())
-            val maxTokField = styledInput("4096", (existing?.optInt("max_tokens", 4096) ?: 4096).toString())
+            val maxTokField = styledInput("16384", (existing?.optInt("max_tokens", 16384) ?: 16384).toString())
             val ctxField = styledInput("128000", (existing?.optInt("context_length", 128000) ?: 128000).toString())
             var toolsEnabled = existing?.optBoolean("tools_enabled", true) ?: true
 
@@ -647,7 +647,7 @@ class InferenceActivity : Activity() {
                 try {
                     val tempVal = tempField.text.toString().replace(',', '.').toDoubleOrNull() ?: 0.2
                     val topPVal = topPField.text.toString().replace(',', '.').toDoubleOrNull() ?: 0.9
-                    val maxTokVal = maxTokField.text.toString().toIntOrNull() ?: 4096
+                    val maxTokVal = maxTokField.text.toString().toIntOrNull() ?: 16384
                     val ctxVal = ctxField.text.toString().toIntOrNull() ?: 128000
                     val savedId = InferenceStore.saveCustomProvider(
                         this@InferenceActivity,

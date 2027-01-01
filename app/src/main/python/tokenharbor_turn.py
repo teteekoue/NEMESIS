@@ -185,7 +185,7 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tr
     )
     user_msg = task if not context else f"Contexte :\n{context}\n\nSous-tâche :\n{task}"
     sub_opts = dict(opts)
-    sub_opts['output'] = min(int(opts.get('output') or 2048), 2048)
+    sub_opts['output'] = min(max(int(opts.get('output') or 8192), 4096), 8192)
     sub_opts['tools_enabled'] = bool(sub_tools)
     messages = [{'role': 'system', 'content': sub_system}, {'role': 'user', 'content': user_msg}]
     if tracker:
@@ -319,6 +319,7 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
         compacted_count=0
         outcome=Outcome(mode,text,offered)
         protocol_retries = 0
+        reasoning_retries = 0
         total_out_tokens = 0
         total_prompt_tokens = 0
         total_gen_ms = 0
@@ -403,6 +404,30 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
             _check_stop();progress('')
             if isinstance(step,str):
                 answer=_redact(step,key)
+                if th.is_reasoning_exhausted(answer, getattr(step, 'limited', False)):
+                    reasoning_retries += 1
+                    cur_max = th.positive(payload.get('max_tokens')) or 4096
+                    ctx_lim = th.positive((opts.get('model') or {}).get('context')) or th.positive(opts.get('context')) or 0
+                    est_in = th.estimate_context(payload, opts)['tokens']
+                    max_allowed = min(65536, max(cur_max, ctx_lim - est_in - 512)) if ctx_lim else 65536
+                    if reasoning_retries <= 2:
+                        retry_payload = dict(payload)
+                        next_max = min(max(cur_max * 2, 16384), max_allowed)
+                        retry_payload['max_tokens'] = next_max
+                        effort_step_down = {'xhigh': 'high', 'high': 'medium', 'medium': 'low'}
+                        cur_eff = str(retry_payload.get('reasoning_effort') or '').lower()
+                        if (reasoning_retries >= 2 or next_max <= cur_max) and cur_eff in effort_step_down:
+                            retry_payload['reasoning_effort'] = effort_step_down[cur_eff]
+                        elif reasoning_retries >= 2 and not cur_eff:
+                            retry_payload['reasoning_effort'] = 'low'
+                        payload = retry_payload
+                        progress('')
+                        continue
+                    raise th.HarborError(
+                        'Le modèle a consommé tout son budget de sortie (max_tokens) en raisonnement sans produire de réponse. '
+                        'Augmente max_tokens (ex. 16384 ou 32768) ou baisse l’effort de raisonnement dans les réglages du fournisseur.'
+                    )
+                reasoning_retries = 0
                 store._verify_alternate_output(outcome,sid,answer)
                 decision,notice=outcome.decide(answer)
                 if decision!='final' and not getattr(step,'confirmed_stop',False):raise th.HarborError('Livrable non confirmé à la fin du flux. Aucun nouvel appel envoyé.')

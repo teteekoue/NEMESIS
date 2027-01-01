@@ -232,6 +232,30 @@ class EngineUpgradeTests(unittest.TestCase):
             with mobile_agent._BG_CACHE_LOCK:
                 mobile_agent._BG_CACHE.clear()
 
+    def test_reasoning_exhaustion_detection_and_budget_boost(self):
+        err_msg = (
+            'The model used its entire max_tokens budget on reasoning and returned no answer. '
+            'Reasoning tokens count toward max_tokens: raise max_tokens (or lower the reasoning effort) '
+            'and try again.\n\n[Limite de sortie atteinte.]'
+        )
+        self.assertTrue(th.is_reasoning_exhausted(err_msg, limited=True))
+        self.assertFalse(th.is_reasoning_exhausted('Voici la réponse finale en français.', limited=False))
+
+        # Small saved max_tokens (4096) with high reasoning effort is safely lifted
+        opts = {
+            'model': {'id': 'claude-haiku-4.5', 'context': 128000},
+            'output': 4096,
+            'effort': 'high',
+            'tools_enabled': False,
+        }
+        payload = th.make_payload([], {'role': 'user', 'text': 'Crée une vidéo', 'attachments': []}, opts, self.tmp.name, 'SYS', ())
+        self.assertEqual(payload['max_tokens'], 24576)
+
+        # Unset max_tokens defaults to 16384 on >=64k context
+        opts_default = {'model': {'id': 'm', 'context': 128000}, 'tools_enabled': False}
+        payload_default = th.make_payload([], {'role': 'user', 'text': 'Bonjour', 'attachments': []}, opts_default, self.tmp.name, 'SYS', ())
+        self.assertEqual(payload_default['max_tokens'], 16384)
+
 
 if __name__ == '__main__':
     unittest.main()
