@@ -41,6 +41,8 @@ les notes de la release. `v1.0.3` (run `53126265020`, le
 code 33 publié sous l'étiquette v1.0.2), mêmes clé et signature.
 `v1.0.4` (run `53144694551`, le 2026-12-29) — versionName
 1.0.4/code 35, mêmes clé et signature.
+`v1.0.5` (run `53149250035`) — versionName
+1.0.5/code 36, mêmes clé et signature.
 
 Un `push` sur `main` relance les builds (artefacts du run), sans émulateur.
 Un `push` sur une branche de session `arena/*` lance en plus l'émulateur :
