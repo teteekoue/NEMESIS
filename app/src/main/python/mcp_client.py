@@ -1,9 +1,9 @@
-"""MCP tools client: Streamable HTTP and a persistent stdio process over SSH.
+"""MCP tools client: Streamable HTTP, stdio over SSH, and local stdio inside embedded PRoot Linux.
 
 Implements initialize, initialized, paginated tools/list and tools/call. This is
 not an OAuth, resources, prompts, sampling, or legacy SSE client.
 """
-import json, threading, uuid
+import collections, json, select, threading, time, uuid
 from urllib.parse import urlparse
 
 class McpError(Exception): pass
@@ -13,13 +13,93 @@ class McpClient:
         self.transport=transport; self.target=target; self.server_id=server_id; self.secret=secret
         self.lock=threading.RLock(); self.session_id=None; self.protocol=None; self.initialized=False
         self._http=None
+        self._proc=None
+        self._mounts=None
+        self._stderr=collections.deque(maxlen=20)
         if transport=='http':
             import requests
             parsed=urlparse(target)
             if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
                 raise McpError('URL MCP HTTP(S) invalide')
             self._http=requests.Session(); self._http.trust_env=False
-        elif transport!='ssh_stdio': raise McpError('Transport MCP non pris en charge')
+        elif transport not in ('ssh_stdio', 'local_stdio'):
+            raise McpError('Transport MCP non pris en charge')
+
+    def _ensure_local_proc(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._close_local_proc()
+        import proot_runtime
+        try:
+            proc, cm = proot_runtime.spawn_stdio_process(self.target)
+        except Exception as exc:
+            raise McpError('MCP local indisponible : ' + str(exc))
+        self._proc = proc
+        self._mounts = cm
+        def _drain_err(p):
+            try:
+                for raw in iter(p.stderr.readline, b''):
+                    self._stderr.append(raw.decode('utf-8', 'replace').strip()[:200])
+            except Exception:
+                pass
+        threading.Thread(target=_drain_err, args=(proc,), daemon=True).start()
+        return proc
+
+    def _close_local_proc(self):
+        proc, cm = self._proc, self._mounts
+        self._proc = None; self._mounts = None
+        if proc is not None:
+            try:
+                if proc.stdin: proc.stdin.close()
+            except Exception: pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try: proc.kill()
+                except Exception: pass
+        if cm is not None:
+            try: cm.__exit__(None, None, None)
+            except Exception: pass
+
+    def _local_exchange(self, payload, timeout_s=45.0):
+        ident = payload.get('id')
+        proc = self._ensure_local_proc()
+        line = (json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+        try:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+        except Exception as exc:
+            self._close_local_proc()
+            err_tail = (' | ' + self._stderr[-1]) if self._stderr else ''
+            raise McpError('Processus MCP local interrompu : ' + str(exc) + err_tail)
+        if ident is None:
+            return {}
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                err_tail = (' | ' + self._stderr[-1]) if self._stderr else ''
+                self._close_local_proc()
+                raise McpError('Serveur MCP local arrêté prématurément' + err_tail)
+            remaining = max(0.05, min(0.5, deadline - time.monotonic()))
+            ready, _, _ = select.select([proc.stdout], [], [], remaining)
+            if not ready:
+                continue
+            raw = proc.stdout.readline()
+            if not raw:
+                err_tail = (' | ' + self._stderr[-1]) if self._stderr else ''
+                self._close_local_proc()
+                raise McpError('Flux MCP local fermé sans réponse' + err_tail)
+            text = raw.decode('utf-8', 'replace').strip()
+            if not text:
+                continue
+            try:
+                value = json.loads(text)
+            except Exception:
+                continue
+            if isinstance(value, dict) and value.get('id') == ident:
+                return value
+        raise McpError('Délai MCP local dépassé')
 
     def close(self):
         if self._http:
@@ -30,10 +110,14 @@ class McpClient:
                 from java import jclass
                 jclass('com.nemesis.apk.McpSshBridge').close(self.server_id)
             except Exception: pass
+        if self.transport=='local_stdio':
+            self._close_local_proc()
         self.initialized=False
 
     def _exchange(self, payload):
         ident=payload.get('id')
+        if self.transport=='local_stdio':
+            return self._local_exchange(payload)
         if self.transport=='ssh_stdio':
             try:
                 from java import jclass

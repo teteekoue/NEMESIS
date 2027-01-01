@@ -66,6 +66,13 @@ _ANDROID_ABI = ""
 _DNS_SERVERS = ""
 _INSTALL_PROGRESS = {}
 _INSTALL_PROGRESS_LOCK = threading.RLock()
+_NATIVE_LIBS_CACHE = None
+_NATIVE_LIBS_LOCK = threading.Lock()
+_DNS_CACHE = {"ts": 0.0, "raw": "", "ips": [], "path": "", "written": ""}
+_DNS_LOCK = threading.Lock()
+_READY_CACHE = {}
+_BASH_CACHE = {}
+_DIR_CACHE = set()
 
 
 import linux_volume
@@ -203,8 +210,18 @@ def _is_ready(path, version):
         return False
 
 
+def _is_ready_cached(path, version):
+    key = str(path)
+    if _READY_CACHE.get(key) is True:
+        return True
+    ok = _is_ready(path, version)
+    if ok:
+        _READY_CACHE[key] = True
+    return ok
+
+
 def installed(distro):
-    try:return _is_ready(_target_path(distro),SPECS[distro]['version'])
+    try:return _is_ready_cached(_target_path(distro),SPECS[distro]['version'])
     except (KeyError,ValueError,OSError):return False
 
 
@@ -630,64 +647,72 @@ def install_log(distro, maximum=200000):
     return _data({"success": True, "id": distro, "path": str(path), "log": text})
 
 
-def _proot_env(libs, tmp, extra=None):
+def _proot_env(libs, tmp, extra=None, verbose=False):
     env = os.environ.copy()
     env.update({"PROOT_LOADER": str(libs / "proot-loader"), "PROOT_TMP_DIR": str(tmp),
                 "PROOT_NO_SECCOMP": "1", "LD_LIBRARY_PATH": str(libs) + ":" + str(_NATIVE_LIB_DIR),
                 "TMPDIR": str(tmp), "HOME": "/root",
                 "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOSTNAME": "nemesis", "DEBIAN_FRONTEND": "noninteractive",
-                # PRoot note ses diagnostics à partir du niveau 1 : on le force
-                # pour que les messages du moteur soient toujours capturés.
-                "PROOT_VERBOSE": "1"})
+                "PROOT_VERBOSE": "1" if verbose else "0"})
     if extra:
         env.update(extra)
     return env
 
 
 def _ensure_native_libs():
-    """Copie atomiquement les bibliothèques PRoot de l'APK vers le dossier de travail."""
-    native_dir = Path(_NATIVE_LIB_DIR)
-    data_dir = Path(_FILES_DIR) / "nemesis-linux"
-    libs = data_dir / "libs"
-    tmp = data_dir / "tmp"
-    libs.mkdir(parents=True, exist_ok=True)
-    tmp.mkdir(parents=True, exist_ok=True)
-    for name in ("libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"):
-        source = native_dir / name
-        if not source.is_file():
-            raise RuntimeError("Bibliothèque PRoot absente: " + name)
-        target = libs / ("proot-loader" if name == "libproot-loader.so" else name)
-        src_stat = source.stat()
-        needs_copy = not target.exists()
-        if not needs_copy:
+    """Copie atomiquement les bibliothèques PRoot de l'APK vers le dossier de travail (mis en cache)."""
+    global _NATIVE_LIBS_CACHE
+    cache_key = (_FILES_DIR, _NATIVE_LIB_DIR)
+    cached = _NATIVE_LIBS_CACHE
+    if cached is not None and cached[0] == cache_key:
+        return cached[1], cached[2]
+    with _NATIVE_LIBS_LOCK:
+        cached = _NATIVE_LIBS_CACHE
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2]
+        native_dir = Path(_NATIVE_LIB_DIR)
+        data_dir = Path(_FILES_DIR) / "nemesis-linux"
+        libs = data_dir / "libs"
+        tmp = data_dir / "tmp"
+        libs.mkdir(parents=True, exist_ok=True)
+        tmp.mkdir(parents=True, exist_ok=True)
+        for name in ("libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"):
+            source = native_dir / name
+            if not source.is_file():
+                raise RuntimeError("Bibliothèque PRoot absente: " + name)
+            target = libs / ("proot-loader" if name == "libproot-loader.so" else name)
+            src_stat = source.stat()
+            needs_copy = not target.exists()
+            if not needs_copy:
+                try:
+                    tgt_stat = target.stat()
+                    needs_copy = (tgt_stat.st_size != src_stat.st_size) or (int(tgt_stat.st_mtime) != int(src_stat.st_mtime))
+                except OSError:
+                    needs_copy = True
+            if needs_copy:
+                staged = libs / (target.name + ".tmp")
+                shutil.copyfile(source, staged)
+                os.chmod(staged, 0o700 if name in ("libproot.so", "libproot-loader.so") else 0o600)
+                try:
+                    os.utime(staged, (src_stat.st_atime, src_stat.st_mtime))
+                except OSError:
+                    pass
+                os.replace(staged, target)
+            else:
+                os.chmod(target, 0o700 if name in ("libproot.so", "libproot-loader.so") else 0o600)
+        versioned = libs / "libtalloc.so.2"
+        if not os.path.lexists(str(versioned)):
+            os.symlink("libtalloc.so", str(versioned))
+        elif versioned.is_symlink():
             try:
-                tgt_stat = target.stat()
-                needs_copy = (tgt_stat.st_size != src_stat.st_size) or (int(tgt_stat.st_mtime) != int(src_stat.st_mtime))
-            except OSError:
-                needs_copy = True
-        if needs_copy:
-            staged = libs / (target.name + ".tmp")
-            shutil.copyfile(source, staged)
-            os.chmod(staged, 0o700 if name in ("libproot.so", "libproot-loader.so") else 0o600)
-            try:
-                os.utime(staged, (src_stat.st_atime, src_stat.st_mtime))
+                if os.readlink(str(versioned)) != "libtalloc.so":
+                    versioned.unlink()
+                    os.symlink("libtalloc.so", str(versioned))
             except OSError:
                 pass
-            os.replace(staged, target)
-        else:
-            os.chmod(target, 0o700 if name in ("libproot.so", "libproot-loader.so") else 0o600)
-    versioned = libs / "libtalloc.so.2"
-    if not os.path.lexists(str(versioned)):
-        os.symlink("libtalloc.so", str(versioned))
-    elif versioned.is_symlink():
-        try:
-            if os.readlink(str(versioned)) != "libtalloc.so":
-                versioned.unlink()
-                os.symlink("libtalloc.so", str(versioned))
-        except OSError:
-            pass
-    return libs, tmp
+        _NATIVE_LIBS_CACHE = (cache_key, libs, tmp)
+        return libs, tmp
 
 
 _GUEST_PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
@@ -722,6 +747,10 @@ def _launch(libs, guest, work, binds, argv, variables=None, link2symlink=False):
 
 
 def _dns_now():
+    now = time.monotonic()
+    with _DNS_LOCK:
+        if now - _DNS_CACHE["ts"] < 15.0 and _DNS_CACHE["ips"]:
+            return list(_DNS_CACHE["ips"])
     raw=_DNS_SERVERS
     try:
         from java import jclass
@@ -732,7 +761,27 @@ def _dns_now():
         try: ip=str(ipaddress.ip_address(entry.strip()))
         except ValueError: continue
         if ip not in result: result.append(ip)
-    return result[:3]
+    ips = result[:3]
+    with _DNS_LOCK:
+        _DNS_CACHE["ts"] = now
+        _DNS_CACHE["raw"] = raw
+        _DNS_CACHE["ips"] = list(ips)
+    return ips
+
+
+def _resolv_file(tmp, dns):
+    content = ''.join('nameserver '+ip+'\n' for ip in dns)
+    path = str(Path(tmp) / 'nemesis-resolv.conf')
+    with _DNS_LOCK:
+        if _DNS_CACHE["path"] == path and _DNS_CACHE["written"] == content and os.path.isfile(path):
+            return path
+        staged = path + '.tmp'
+        with open(staged, 'w', encoding='ascii') as f:
+            f.write(content)
+        os.replace(staged, path)
+        _DNS_CACHE["path"] = path
+        _DNS_CACHE["written"] = content
+    return path
 
 
 @contextlib.contextmanager
@@ -740,9 +789,7 @@ def _session_mounts(guest,tmp,distro):
     with contextlib.ExitStack() as stack:
         binds=[]; dns=_dns_now()
         if dns:
-            f=stack.enter_context(tempfile.NamedTemporaryFile(dir=tmp,prefix='dns-'))
-            f.write(''.join('nameserver '+ip+'\n' for ip in dns).encode('ascii'));f.flush()
-            binds+=['-b',f.name+':/etc/resolv.conf']
+            binds+=['-b',_resolv_file(tmp, dns)+':/etc/resolv.conf']
         if distro=='alpine' and _ANDROID_ABI in ('armeabi-v7a','x86'):
             from alpine_install_transport import session_repositories
             binds+=stack.enter_context(session_repositories(guest,tmp,SPECS['alpine']['arches'][_ANDROID_ABI][0]))
@@ -775,7 +822,7 @@ def _run_guest(guest, command, timeout=1800, label="guest", libs=None, tmp=None,
     """Exécute une commande dans le guest et rend (code de sortie, sortie complète)."""
     if libs is None or tmp is None:
         libs, tmp = _ensure_native_libs()
-    env = _proot_env(libs, tmp)
+    env = _proot_env(libs, tmp, verbose=True)
     args = _guest_args(guest, command, libs, extra_args, link2symlink=(distro=="debian"))
     try:
         completed = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1318,16 +1365,45 @@ def remove(distro):
                 raise ValueError("Chemin d'installation invalide")
             with _ROOTFS_LOCK:
                 shutil.rmtree(target)
+        _READY_CACHE.clear()
+        _BASH_CACHE.clear()
+        _DIR_CACHE.clear()
         return _data({"success": True, "id": distro, "removed": True})
     except Exception as exc:
         return _data({"success": False, "error": str(exc)[:300]})
 
 
+_SKILLS_BIND_CACHE = {}
+
+
 def _skills_bind(guest):
+    key = str(guest)
+    cached = _SKILLS_BIND_CACHE.get(key)
+    if cached is not None:
+        return cached
     directory=guest/'opt'/'nemesis'/'skills'
     if directory.resolve()!=guest.resolve()/'opt'/'nemesis'/'skills':raise ValueError('Destination des skills non sûre dans Linux')
     directory.mkdir(parents=True,exist_ok=True)
-    return str(linux_volume.bucket(_FILES_DIR,'Skills'))+':/opt/nemesis/skills'
+    bind = str(linux_volume.bucket(_FILES_DIR,'Skills'))+':/opt/nemesis/skills'
+    _SKILLS_BIND_CACHE[key] = bind
+    return bind
+
+
+def _ensure_dir_cached(path):
+    key = str(path)
+    if key not in _DIR_CACHE:
+        path.mkdir(exist_ok=True)
+        _DIR_CACHE.add(key)
+
+
+def _guest_shell_cmd(guest, command):
+    key = str(guest)
+    has_bash = _BASH_CACHE.get(key)
+    if has_bash is None:
+        bash_bin = guest / 'bin' / 'bash'
+        has_bash = bash_bin.is_file() or bash_bin.is_symlink()
+        _BASH_CACHE[key] = has_bash
+    return ['/bin/bash' if has_bash else '/bin/sh', '-c', str(command)]
 
 
 def execute(command, timeout_seconds=120, workspace="", distro="alpine"):
@@ -1336,14 +1412,16 @@ def execute(command, timeout_seconds=120, workspace="", distro="alpine"):
             raise ValueError("Commande vide")
         distro, spec, (arch, _) = _spec(distro)
         guest = _target_path(distro)
-        if not _is_ready(guest, spec['version']): raise ValueError("Cette distribution n'est pas installée")
-        libs,base_tmp=_ensure_native_libs(); tmp=base_tmp/distro; tmp.mkdir(exist_ok=True)
-        host_workspace=linux_volume.mount(_FILES_DIR,workspace);host_workspace.mkdir(parents=True,exist_ok=True)
-        (guest/'workspace').mkdir(exist_ok=True)
-        shell=['/bin/sh','-c','if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi','nemesis-shell',str(command)]
+        if not _is_ready_cached(guest, spec['version']): raise ValueError("Cette distribution n'est pas installée")
+        libs,base_tmp=_ensure_native_libs(); tmp=base_tmp/distro; _ensure_dir_cached(tmp)
+        host_workspace=linux_volume.mount(_FILES_DIR,workspace)
+        if not host_workspace.is_dir():
+            host_workspace.mkdir(parents=True,exist_ok=True)
+        _ensure_dir_cached(guest/'workspace')
+        shell=_guest_shell_cmd(guest, command)
         with _session_mounts(guest,tmp,distro) as binds:
             args=_launch(libs,guest,'/workspace',binds+['-b',_skills_bind(guest),'-b',str(host_workspace)+':/workspace'],shell,link2symlink=(distro=='debian'))
-            completed=subprocess.run(args,env=_proot_env(libs,tmp),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+            completed=subprocess.run(args,env=_proot_env(libs,tmp,verbose=False),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                                      timeout=max(1,min(int(timeout_seconds),600)),check=False)
         output = completed.stdout.decode("utf-8", "replace")[:512 * 1024]
         return _data({"success": completed.returncode == 0, "exit_code": completed.returncode,
@@ -1354,6 +1432,44 @@ def execute(command, timeout_seconds=120, workspace="", distro="alpine"):
         return _data({"success": False, "error": "Délai PRoot dépassé", "output": text[-12000:], "executor": "proot", "distro": str(distro)})
     except Exception as exc:
         return _data({"success": False, "error": "PRoot : " + str(exc)[:300], "executor": "proot", "distro": str(distro)})
+
+
+def spawn_stdio_process(command, workspace="", distro="alpine"):
+    """Launch a persistent interactive stdin/stdout subprocess inside PRoot Linux (used by local MCP stdio)."""
+    if not command or not str(command).strip():
+        raise ValueError("Commande MCP locale vide")
+    distro, spec, (_arch, _) = _spec(distro)
+    guest = _target_path(distro)
+    if not _is_ready_cached(guest, spec['version']):
+        raise ValueError("Linux embarqué non installé ; installez Alpine dans Paramètres.")
+    libs, base_tmp = _ensure_native_libs()
+    tmp = base_tmp / distro
+    _ensure_dir_cached(tmp)
+    host_workspace = linux_volume.mount(_FILES_DIR, workspace)
+    if not host_workspace.is_dir():
+        host_workspace.mkdir(parents=True, exist_ok=True)
+    _ensure_dir_cached(guest / 'workspace')
+    shell = _guest_shell_cmd(guest, command)
+    # Build persistent mounts without tearing them down immediately.
+    cm = _session_mounts(guest, tmp, distro)
+    binds = cm.__enter__()
+    try:
+        args = _launch(libs, guest, '/workspace', binds + ['-b', _skills_bind(guest), '-b', str(host_workspace) + ':/workspace'], shell)
+        proc = subprocess.Popen(
+            args,
+            env=_proot_env(libs, tmp, verbose=False),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        return proc, cm
+    except Exception:
+        try:
+            cm.__exit__(None, None, None)
+        except Exception:
+            pass
+        raise
 
 
 
@@ -1602,8 +1718,279 @@ def preview_start(session_id,workspace,path,command,port,distro):
         return _data({"success":False,"error":"Aperçu local : "+str(exc)[:320]})
 
 
+_BG_JOBS = {}
+_BG_JOBS_LOCK = threading.RLock()
+_BG_MAX_KEEP = 30
+_BG_MAX_RUNNING = 8
+_BG_MAX_LOG_BYTES = 2 * 1024 * 1024
+
+
+def _bg_log_dir():
+    d = Path(_FILES_DIR) / "nemesis-linux" / "bg-logs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _bg_prune_locked():
+    finished = [
+        (j["started_at"], jid)
+        for jid, j in _BG_JOBS.items()
+        if j["process"].poll() is not None or j.get("stopped")
+    ]
+    if len(finished) <= _BG_MAX_KEEP:
+        return
+    finished.sort()
+    for _, jid in finished[: len(finished) - _BG_MAX_KEEP]:
+        job = _BG_JOBS.pop(jid, None)
+        if job and job.get("log_file"):
+            try:
+                Path(job["log_file"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _tail_file(path, tail_lines=100, max_bytes=32768):
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return "", 0, False
+        size = p.stat().st_size
+        if size == 0:
+            return "", 0, False
+        read_len = min(size, max(max_bytes, 4096))
+        with p.open("rb") as f:
+            if size > read_len:
+                f.seek(size - read_len)
+            data = f.read(read_len)
+        truncated = size > read_len
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if truncated and lines:
+            lines = lines[1:]
+        cap = max(1, min(int(tail_lines or 100), 500))
+        if len(lines) > cap:
+            lines = lines[-cap:]
+            truncated = True
+        out = "\n".join(lines)
+        if len(out) > max_bytes:
+            out = out[-max_bytes:]
+            truncated = True
+        return out, size, truncated
+    except OSError:
+        return "", 0, False
+
+
+def _bg_job_snapshot(job, include_tail=True, tail_lines=80):
+    proc = job["process"]
+    rc = proc.poll()
+    if job.get("stopped"):
+        state = "stopped"
+        if rc is None:
+            rc = job.get("exit_code")
+    elif rc is None:
+        state = "running"
+    else:
+        state = "finished"
+        job["exit_code"] = rc
+        if job.get("ended_at") is None:
+            job["ended_at"] = time.time()
+    ended = job.get("ended_at") or time.time()
+    elapsed = max(0.0, ended - job["started_at"])
+    snap = {
+        "job_id": job["id"],
+        "name": job["name"],
+        "command": job["command"][:240],
+        "cwd": job["cwd"],
+        "status": state,
+        "exit_code": rc,
+        "pid": proc.pid,
+        "elapsed_s": round(elapsed, 1),
+        "started_at": job["started_at"],
+        "executor": "proot",
+        "distro": job["distro"],
+    }
+    if include_tail:
+        tail, size, trunc = _tail_file(job["log_file"], tail_lines=tail_lines)
+        snap["log_bytes"] = size
+        snap["log_tail"] = tail
+        snap["truncated"] = trunc
+    else:
+        try:
+            snap["log_bytes"] = Path(job["log_file"]).stat().st_size
+        except OSError:
+            snap["log_bytes"] = 0
+    return snap
+
+
+def _bg_safe_cwd(raw_cwd):
+    val = str(raw_cwd or "").strip()
+    if not val or val in (".", "/workspace"):
+        return "/workspace"
+    if val.startswith("/workspace/"):
+        rel = val[len("/workspace/"):]
+    elif val.startswith("/"):
+        raise ValueError("cwd doit être relatif au workspace Linux (ou commencer par /workspace)")
+    else:
+        rel = val
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts) or any(ord(c) < 32 for c in val):
+        raise ValueError("cwd hors du workspace interdit")
+    return "/workspace" if not parts else "/workspace/" + "/".join(parts)
+
+
+def bg_start(command, workspace="", distro="alpine", name="", cwd="", session_id=""):
+    import uuid
+    try:
+        cmd = str(command or "")
+        if not cmd.strip():
+            raise ValueError("Commande vide")
+        if len(cmd) > 16000:
+            raise ValueError("Commande trop longue (16 000 caractères max)")
+        distro, spec, _ = _spec(distro)
+        guest = _target_path(distro)
+        if not _is_ready_cached(guest, spec["version"]):
+            raise ValueError("Cette distribution n'est pas installée")
+        guest_cwd = _bg_safe_cwd(cwd)
+        libs, base_tmp = _ensure_native_libs()
+        tmp = base_tmp / (distro + "-bg")
+        _ensure_dir_cached(tmp)
+        host_workspace = linux_volume.mount(_FILES_DIR, workspace)
+        if not host_workspace.is_dir():
+            host_workspace.mkdir(parents=True, exist_ok=True)
+        _ensure_dir_cached(guest / "workspace")
+        with _BG_JOBS_LOCK:
+            _bg_prune_locked()
+            running = sum(1 for j in _BG_JOBS.values() if j["process"].poll() is None and not j.get("stopped"))
+            if running >= _BG_MAX_RUNNING:
+                raise RuntimeError("Limite de %d tâches en arrière-plan actives atteinte. Arrête-en une avant d'en lancer une nouvelle." % _BG_MAX_RUNNING)
+        job_id = "bg-" + uuid.uuid4().hex[:10]
+        label = str(name or "").strip()[:80] or job_id
+        log_path = _bg_log_dir() / (job_id + ".log")
+        shell = _guest_shell_cmd(guest, cmd)
+
+        def build(binds):
+            return _launch(
+                libs,
+                guest,
+                guest_cwd,
+                binds + ["-b", _skills_bind(guest), "-b", str(host_workspace) + ":/workspace"],
+                shell,
+            )
+
+        log_fh = open(log_path, "wb")
+        try:
+            process = _spawn_session(
+                guest,
+                tmp,
+                distro,
+                build,
+                env=_proot_env(libs, tmp, verbose=False),
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                start_new_session=True,
+            )
+        except Exception:
+            log_fh.close()
+            try:
+                log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        # Child owns the duplicated log FD; close parent copy immediately.
+        log_fh.close()
+        job = {
+            "id": job_id,
+            "name": label,
+            "command": cmd,
+            "cwd": guest_cwd,
+            "distro": distro,
+            "session_id": str(session_id or ""),
+            "process": process,
+            "log_file": str(log_path),
+            "started_at": time.time(),
+            "ended_at": None,
+            "exit_code": None,
+            "stopped": False,
+        }
+        with _BG_JOBS_LOCK:
+            _BG_JOBS[job_id] = job
+        # Give instant-fail commands a brief moment to report immediate exit code cleanly.
+        time.sleep(0.15)
+        snap = _bg_job_snapshot(job, include_tail=True, tail_lines=40)
+        return _data(dict(success=True, **snap))
+    except Exception as exc:
+        return _data({"success": False, "error": "Arrière-plan PRoot : " + str(exc)[:300]})
+
+
+def bg_status(job_id, tail_lines=60):
+    key = str(job_id or "").strip()
+    with _BG_JOBS_LOCK:
+        job = _BG_JOBS.get(key)
+        if not job:
+            return _data({"success": False, "error": "Tâche en arrière-plan introuvable : " + key})
+        return _data(dict(success=True, **_bg_job_snapshot(job, include_tail=True, tail_lines=tail_lines)))
+
+
+def bg_logs(job_id, tail_lines=100):
+    key = str(job_id or "").strip()
+    with _BG_JOBS_LOCK:
+        job = _BG_JOBS.get(key)
+        if not job:
+            return _data({"success": False, "error": "Tâche en arrière-plan introuvable : " + key})
+        snap = _bg_job_snapshot(job, include_tail=True, tail_lines=tail_lines)
+        return _data(dict(success=True, **snap))
+
+
+def bg_list(session_id=""):
+    sid = str(session_id or "").strip()
+    with _BG_JOBS_LOCK:
+        _bg_prune_locked()
+        items = [
+            _bg_job_snapshot(j, include_tail=False)
+            for j in sorted(_BG_JOBS.values(), key=lambda x: x["started_at"], reverse=True)
+            if not sid or not j.get("session_id") or j.get("session_id") == sid
+        ]
+    return _data({"success": True, "jobs": items[:_BG_MAX_KEEP], "executor": "proot"})
+
+
+def bg_stop(job_id, force=False):
+    import signal
+    key = str(job_id or "").strip()
+    with _BG_JOBS_LOCK:
+        job = _BG_JOBS.get(key)
+        if not job:
+            return _data({"success": False, "error": "Tâche en arrière-plan introuvable : " + key})
+    proc = job["process"]
+    try:
+        if proc.poll() is None:
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            try:
+                os.killpg(proc.pid, sig)
+            except OSError:
+                proc.kill() if force else proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        job["stopped"] = True
+        job["exit_code"] = proc.poll()
+        job["ended_at"] = time.time()
+        return _data(dict(success=True, stopped=True, **_bg_job_snapshot(job, include_tail=True, tail_lines=40)))
+    except Exception as exc:
+        return _data({"success": False, "error": "Arrêt impossible : " + str(exc)[:220]})
+
+
 def configure(files_dir, native_lib_dir, android_abi, dns_servers=""):
-    global _FILES_DIR, _NATIVE_LIB_DIR, _ANDROID_ABI, _DNS_SERVERS
+    global _FILES_DIR, _NATIVE_LIB_DIR, _ANDROID_ABI, _DNS_SERVERS, _NATIVE_LIBS_CACHE
     # Oreo exposes /data/user/0 as a system-owned alias of /data/data. Resolve
     # only the application-provided private root, not any untrusted guest child.
     # Otherwise the repository confinement check skips every official mirror.
@@ -1611,3 +1998,10 @@ def configure(files_dir, native_lib_dir, android_abi, dns_servers=""):
     _NATIVE_LIB_DIR = str(native_lib_dir)
     _ANDROID_ABI = _native_abi(Path(native_lib_dir)/"libproot.so",android_abi)
     _DNS_SERVERS = str(dns_servers)
+    _NATIVE_LIBS_CACHE = None
+    _READY_CACHE.clear()
+    _BASH_CACHE.clear()
+    _DIR_CACHE.clear()
+    _SKILLS_BIND_CACHE.clear()
+    with _DNS_LOCK:
+        _DNS_CACHE.update({"ts": 0.0, "raw": "", "ips": [], "path": "", "written": ""})

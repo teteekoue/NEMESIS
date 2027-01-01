@@ -83,7 +83,7 @@ def page(db,sid,turn,number):
             raw=db.execute('SELECT text FROM messages WHERE session_id=? AND id=?',(sid,e['id'])).fetchone()[0]
             try:
                 r=clean(json.loads(raw).get('result',{}))
-                peek=next((str(r[k]) for k in ('error','output','stdout','local_time','content','path','title','note') if isinstance(r.get(k),str) and r[k]),'')
+                peek=next((str(r[k]) for k in ('error','output','stdout','log_tail','local_time','content','path','title','note') if isinstance(r.get(k),str) and r[k]),'')
                 if e['tool']=='create_pdf' and r.get('verified') and r.get('success') and isinstance(r.get('pages'),int):
                     n=r['pages'];peek=f"{n} page{'s' if n>1 else ''} · {r.get('bytes',0):,} octets · ouverture vérifiée".replace(',','\u202f')
                 if not peek and 'passed' in r:peek=str(r['passed'])+' / '+str(r.get('total','?'))+' tests réussis'

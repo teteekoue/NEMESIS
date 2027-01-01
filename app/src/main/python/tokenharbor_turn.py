@@ -38,10 +38,17 @@ def _result_limit_for(opts):
     return RESULT_LIMIT
 
 
+_TOKEN_RE = re.compile(r'\b(?:thk_live_|gh[pousr]_|github_pat_)[A-Za-z0-9_\-]{8,}')
+_BEARER_RE = re.compile(r'(?i)(\bBearer\s+)[A-Za-z0-9_./+=\-]{8,}')
+_SENSITIVE_ARG_RE = re.compile(r'\b(?:thk_live_|gh[pousr]_|github_pat_)|\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+')
+
+
 def _redact(text,key):
     text=str(text).replace(key,'[clé masquée]') if key else str(text)
-    text=re.sub(r'\b(?:thk_live_|gh[pousr]_|github_pat_)[A-Za-z0-9_\-]{8,}', '[jeton masqué]', text)
-    return re.sub(r'(?i)(\bBearer\s+)[A-Za-z0-9_./+=\-]{8,}', r'\1[masqué]',text)
+    if _SENSITIVE_ARG_RE.search(text):
+        text=_TOKEN_RE.sub('[jeton masqué]', text)
+        text=_BEARER_RE.sub(r'\1[masqué]', text)
+    return text
 
 
 def _observation(result,key,limit=RESULT_LIMIT):
@@ -50,9 +57,47 @@ def _observation(result,key,limit=RESULT_LIMIT):
     # Scrub common tokens and the current credential before persistence or transmission. Do not log a raw dump.
     encoded=_redact(json.dumps(result,ensure_ascii=False,separators=(',',':')),key)
     if len(encoded)>limit:
-        return {'success':bool(result.get('success')),'truncated':True,'excerpt':encoded[:limit],
-                'note':'Résultat partiel : lecture limitée pour le client mobile.'}
+        excerpt = th._smart_trim_text(encoded, limit)
+        return {'success':bool(result.get('success')),'truncated':True,'excerpt':excerpt,
+                'note':'Résultat partiel : début, lignes clés (erreurs/avertissements) et fin conservés.'}
     return json.loads(encoded)
+
+
+def _evaluate_repeat(batch, last_sig, same_sig_total, unchanged_repeats):
+    """Adaptive duplicate-action guard: keeps Computer Use and polling autonomous while preventing infinite stuck loops."""
+    sig = json.dumps([(n, a) for _, n, a in batch], sort_keys=True, ensure_ascii=False)
+    is_ui_batch = any(n == 'android_device' for _, n, _ in batch)
+    is_poll_batch = all(n in READ_ONLY_TOOLS or n == 'background_command' for _, n, _ in batch)
+    if sig != last_sig:
+        return sig, 1, 0, None, None
+    next_total = same_sig_total + 1
+    next_unchanged = unchanged_repeats + 1
+    # Generous limits for Computer Use (e.g. scrolling down a feed or clicking Next) and polling.
+    max_total = 16 if is_ui_batch else (12 if is_poll_batch else 6)
+    max_unchanged = 6 if (is_ui_batch or is_poll_batch) else 4
+    warn_at = 2 if (is_ui_batch or is_poll_batch) else 1
+    if next_unchanged >= max_unchanged or next_total > max_total:
+        return (
+            sig, next_total, next_unchanged,
+            'Action répétée trop de fois sans progression apparente. Changement de stratégie requis : arrête cette boucle ou essaie une approche différente.',
+            None,
+        )
+    if next_unchanged >= warn_at:
+        hint = (
+            f'[Autonomie] Cette même action a été répétée {next_unchanged} fois de suite sans changement apparent. '
+            'Adapte ta stratégie : vérifie l’écran, essaie un autre élément, fais défiler dans l’autre sens, attends plus longtemps (wait_text) ou conclus si la cible est introuvable.'
+            if is_ui_batch else
+            f'[Autonomie] Cette même action a été répétée {next_unchanged} fois de suite sans nouveau résultat. '
+            'Change d’approche ou conclus avec les éléments déjà obtenus.'
+        )
+        return sig, next_total, next_unchanged, None, hint
+    return sig, next_total, next_unchanged, None, None
+
+
+def _batch_result_sig(feedback):
+    """Lightweight fingerprint of tool outputs to detect whether repeating an action actually made progress."""
+    raw = '|'.join(str(m.get('content') or '')[:4000] for m in feedback)
+    return hash(raw)
 
 
 def _media_used(payload):
@@ -178,20 +223,40 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tr
                 tracker.update(agent_id, status='done', step=step_num, summary=summary[:280])
             return {'success': True, 'id': agent_id, 'role': role, 'profile': profile, 'task': task[:160], 'elapsed_ms': elapsed, 'steps': step_num, 'summary': summary}
         calls = step.get('tool_calls') or []
-        feedback = []
+        sub_batch = []
         for c in calls[:6]:
             cid = c['id']; fn = c['function']; n = fn['name']
+            sub_batch.append((cid, n, fn['arguments']))
+        feedback = []
+        sub_parallel = len(sub_batch) > 1 and all(n in READ_ONLY_TOOLS for _, n, _ in sub_batch)
+        if sub_parallel:
             if tracker:
-                tracker.update(agent_id, status='running', step=step_num, last_tool=n)
-            try:
-                args = th.arguments(fn['arguments'])
-                if n not in sub_tools:
-                    res = {'success': False, 'error': 'Outil non autorisé pour ce sous-agent.'}
-                else:
-                    res = _observation(store._dispatch_agent_tool(mode, sid, n, args, sub_tools), key)
-            except Exception as exc:
-                res = {'success': False, 'error': str(exc)[:220]}
-            feedback.append({'role': 'tool', 'tool_call_id': cid, 'content': json.dumps(res, ensure_ascii=False, separators=(',', ':'))})
+                tracker.update(agent_id, status='running', step=step_num, last_tool=sub_batch[-1][1])
+            def _exec_sub(item):
+                _cid, _n, _raw_args = item
+                try:
+                    _args = th.arguments(_raw_args)
+                    if _n not in sub_tools:
+                        return (_cid, {'success': False, 'error': 'Outil non autorisé pour ce sous-agent.'})
+                    return (_cid, _observation(store._dispatch_agent_tool(mode, sid, _n, _args, sub_tools, recheck=False), key))
+                except Exception as exc:
+                    return (_cid, {'success': False, 'error': str(exc)[:220]})
+            with ThreadPoolExecutor(max_workers=min(6, len(sub_batch))) as pool:
+                for cid, res in pool.map(_exec_sub, sub_batch):
+                    feedback.append({'role': 'tool', 'tool_call_id': cid, 'content': json.dumps(res, ensure_ascii=False, separators=(',', ':'))})
+        else:
+            for cid, n, raw_args in sub_batch:
+                if tracker:
+                    tracker.update(agent_id, status='running', step=step_num, last_tool=n)
+                try:
+                    args = th.arguments(raw_args)
+                    if n not in sub_tools:
+                        res = {'success': False, 'error': 'Outil non autorisé pour ce sous-agent.'}
+                    else:
+                        res = _observation(store._dispatch_agent_tool(mode, sid, n, args, sub_tools, recheck=False), key)
+                except Exception as exc:
+                    res = {'success': False, 'error': str(exc)[:220]}
+                feedback.append({'role': 'tool', 'tool_call_id': cid, 'content': json.dumps(res, ensure_ascii=False, separators=(',', ':'))})
         messages = messages + [step] + feedback
     elapsed = int((time.monotonic() - t0) * 1000)
     note = 'Limite d’étapes atteinte pour ce sous-agent ; vérifiez les éléments déjà recueillis.'
@@ -202,6 +267,8 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tr
 
 def _turn(sid,text,files,opts,key,start,progress,on_save):
     base_url = opts.get('base_url') or None
+    fallback_model = opts.get('fallback_model') or None
+    prompt_cache = bool(opts.get('prompt_cache', False))
     allow_sub = bool(opts.get('allow_subagents', True) and opts.get('tools_enabled', True))
     obs_limit = _result_limit_for(opts)
     th.key_header(key, allow_local=bool(base_url and (base_url.startswith('http://127.0.0.1') or base_url.startswith('http://localhost'))))
@@ -230,12 +297,39 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
         if session['title']=='Nouvelle discussion' and not json.loads(store.rename_session(sid,text[:60])).get('ok'):
             raise th.HarborError('Impossible de préparer la discussion.')
         store._message(sid,'user',text,None,saved_meta);on_save()
-        seen_ids=set();last_batch=None;outcome=Outcome(mode,text,offered)
+        seen_ids=set()
+        last_batch=None; same_sig_total=0; unchanged_repeats=0; last_result_sig=None
+        compacted_count=0
+        outcome=Outcome(mode,text,offered)
         protocol_retries = 0
+        total_out_tokens = 0
+        total_prompt_tokens = 0
+        total_gen_ms = 0
+        any_estimated = False
         while True:
             _check_stop()
+            ctx_info = th.estimate_context(payload, opts)
+            if ctx_info['limit'] and ctx_info['ratio'] >= 0.85:
+                compacted_payload, did_compact = th.compact_messages(payload, opts, target_ratio=0.76)
+                if did_compact:
+                    payload = compacted_payload
+                    compacted_count += 1
+                    ctx_info = th.estimate_context(payload, opts)
             try:
-                step=th.complete(key,payload,progress,store._CANCEL,base_url=base_url)
+                store._set_session_context(sid, {
+                    'tokens': ctx_info['tokens'],
+                    'limit': ctx_info['limit'],
+                    'output': ctx_info['output'],
+                    'ratio': ctx_info['ratio'],
+                    'prompt_tokens': total_prompt_tokens,
+                    'output_tokens': total_out_tokens,
+                    'compacted': compacted_count,
+                    'model': str((opts.get('model') or {}).get('id') or ''),
+                })
+            except Exception:
+                pass
+            try:
+                step=th.complete(key,payload,progress,store._CANCEL,base_url=base_url,fallback_model=fallback_model,prompt_cache=prompt_cache)
             except th.ToolProtocolError as err:
                 _check_stop(); progress('')
                 protocol_retries += 1
@@ -265,6 +359,16 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
                     pass
                 continue
             protocol_retries = 0
+            step_tokens = int(getattr(step, 'output_tokens', 0) or 0)
+            step_prompt = int(getattr(step, 'prompt_tokens', 0) or 0)
+            step_gen_ms = int(getattr(step, 'gen_ms', 0) or 0)
+            if step_prompt > 0:
+                total_prompt_tokens = step_prompt
+            if step_tokens > 0 and step_gen_ms > 0:
+                total_out_tokens += step_tokens
+                total_gen_ms += step_gen_ms
+                if getattr(step, 'tps_estimated', True):
+                    any_estimated = True
             _check_stop();progress('')
             if isinstance(step,str):
                 answer=_redact(step,key)
@@ -274,8 +378,37 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
                 if decision=='blocked':raise th.HarborError(notice)
                 if decision=='continue':
                     if outcome.announcement(answer):store._message(sid,'assistant',answer,phase='progress')
-                    payload=dict(payload,messages=payload['messages']+[{'role':'assistant','content':answer},{'role':'user','content':'[Contrôle d’exécution NEMESIS] '+notice}]);th.check_budget(payload,opts);continue
-                store._message(sid,'assistant',answer,int((time.monotonic()-start)*1000),phase='partial' if getattr(step,'limited',False) else 'final')
+                    payload=dict(payload,messages=payload['messages']+[{'role':'assistant','content':answer},{'role':'user','content':'[Contrôle d’exécution NEMESIS] '+notice}])
+                    try:
+                        th.check_budget(payload,opts)
+                    except th.HarborError:
+                        payload, _ = th.compact_messages(payload, opts, target_ratio=0.72)
+                        compacted_count += 1
+                        th.check_budget(payload, opts)
+                    continue
+                tps = round(total_out_tokens / (total_gen_ms / 1000.0), 1) if total_out_tokens > 0 and total_gen_ms > 0 else None
+                try:
+                    final_ctx = th.estimate_context(payload, opts)
+                    store._set_session_context(sid, {
+                        'tokens': final_ctx['tokens'] + total_out_tokens,
+                        'limit': final_ctx['limit'],
+                        'output': final_ctx['output'],
+                        'ratio': round(min(1.0, (final_ctx['tokens'] + total_out_tokens) / float(final_ctx['limit'])), 3) if final_ctx['limit'] else 0.0,
+                        'prompt_tokens': total_prompt_tokens,
+                        'output_tokens': total_out_tokens,
+                        'compacted': compacted_count,
+                        'model': str(getattr(step, 'used_model', '') or (opts.get('model') or {}).get('id') or ''),
+                    })
+                except Exception:
+                    pass
+                store._message(
+                    sid, 'assistant', answer, int((time.monotonic()-start)*1000),
+                    phase='partial' if getattr(step,'limited',False) else 'final',
+                    output_tokens=total_out_tokens if total_out_tokens > 0 else None,
+                    gen_ms=total_gen_ms if total_gen_ms > 0 else None,
+                    tokens_per_sec=tps,
+                    tps_estimated=1 if any_estimated else 0,
+                )
                 return {'ok':True,'text':answer}
             # Only typed calls from a fully terminated response reach this point. Plain chat/code never executes.
             all_calls = step['tool_calls']
@@ -283,14 +416,18 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
             excess_calls = all_calls[MAX_TOOLS_PER_TURN:]
             batch=[];new_ids=set()
             for c in calls:
-                cid=c['id']; f=c['function']; n=f['name']; args=th.arguments(f['arguments'], tool_name=n)
+                cid=c['id']; f=c['function']; n=f['name']; raw_arg_str=f['arguments']; args=th.arguments(raw_arg_str, tool_name=n)
                 if cid in seen_ids or cid in new_ids:raise th.HarborError('Identifiant d’appel déjà traité. Aucun appel de ce lot rejoué.')
-                sanitized=_redact(json.dumps(args,ensure_ascii=False),key)
-                if json.loads(sanitized)!=args:raise th.HarborError('Une action contenait un identifiant sensible ; lot non exécuté.')
+                if (key and key in raw_arg_str) or _SENSITIVE_ARG_RE.search(raw_arg_str):
+                    sanitized=_redact(json.dumps(args,ensure_ascii=False),key)
+                    if json.loads(sanitized)!=args:raise th.HarborError('Une action contenait un identifiant sensible ; lot non exécuté.')
                 new_ids.add(cid);batch.append((cid,n,args))
-            signature=json.dumps([(n,a) for _,n,a in batch],sort_keys=True,ensure_ascii=False)
-            if signature==last_batch:raise th.HarborError('Même action demandée deux fois de suite sans nouvelle étape. Action non répétée ; consultez l’étape précédente.')
-            last_batch=signature;seen_ids.update(new_ids)
+            last_batch, same_sig_total, unchanged_repeats, repeat_abort, repeat_hint = _evaluate_repeat(
+                batch, last_batch, same_sig_total, unchanged_repeats
+            )
+            if repeat_abort:
+                raise th.HarborError(repeat_abort)
+            seen_ids.update(new_ids)
             if step.get('content'):
                 step=dict(step,content=_redact(step['content'],key));store._message(sid,'assistant',step['content'],phase='progress')
             feedback=[];media=[];remaining=th.MEDIA_LIMIT-_media_used(payload)
@@ -303,11 +440,11 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
                 def _exec_ro(item):
                     _cid, _n, _args = item
                     try:
-                        _raw = store._dispatch_agent_tool(mode, sid, _n, _args, offered)
+                        _raw = store._dispatch_agent_tool(mode, sid, _n, _args, offered, recheck=False)
                         return (_raw, None)
                     except Exception as _exc:
                         return (None, _exc)
-                with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
+                with ThreadPoolExecutor(max_workers=min(MAX_TOOLS_PER_TURN, len(batch))) as pool:
                     outcomes_ro = list(pool.map(_exec_ro, batch))
                 for (cid, n, args), mid, (raw, exc) in zip(batch, mids, outcomes_ro):
                     if exc is not None:
@@ -344,7 +481,7 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
                                 raw = {'success': any(r.get('success') for r in results), 'count': len(results), 'results': results}
                         else:
                             if n in offered:store._before_alternate_writer(outcome,sid,n,args)
-                            raw=store._dispatch_agent_tool(mode,sid,n,args,offered)
+                            raw=store._dispatch_agent_tool(mode,sid,n,args,offered,recheck=False)
                         if n=='read_file' and raw.get('success') and raw.get('attachment_required'):
                             try:
                                 if len(media)>=8:raise ValueError('Maximum quatre médias par retour.')
@@ -368,9 +505,29 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
                         'error': f'Limite de {MAX_TOOLS_PER_TURN} appels d’outils par réponse atteinte ; relance cet appel au tour suivant.',
                     }, ensure_ascii=False, separators=(',', ':')),
                 })
+            res_sig = _batch_result_sig(feedback)
+            if same_sig_total > 1:
+                if last_result_sig is not None and res_sig != last_result_sig:
+                    # The repeated action actually produced a new screen/output (e.g. scrolling down a page), so reset stuck counter!
+                    unchanged_repeats = 0
+                elif repeat_hint:
+                    feedback.append({
+                        'role': 'user',
+                        'content': repeat_hint,
+                    })
+            last_result_sig = res_sig
             # Fresh list avoids mutating an already-submitted body; never add another copy of the user's message.
-            payload=dict(payload,messages=payload['messages']+[step]+feedback+([{'role':'user','content':media}] if media else []))
-            th.check_budget(payload,opts)
+            extra_user = ([{'role': 'user', 'content': media}] if media else [])
+            tail_hint = [m for m in feedback if m.get('role') == 'user']
+            tool_feedback = [m for m in feedback if m.get('role') != 'user']
+            payload = dict(payload, messages=payload['messages'] + [step] + tool_feedback + tail_hint + extra_user)
+            try:
+                th.check_budget(payload, opts)
+            except th.HarborError:
+                payload, did_compact = th.compact_messages(payload, opts, target_ratio=0.74)
+                if did_compact:
+                    compacted_count += 1
+                th.check_budget(payload, opts)
     finally:
         store._cleanup_tmp_attachments(staged_tmp)
 
@@ -382,7 +539,10 @@ def send(sid, text, attachments_json, settings_json, api_key):
         saved=True
     def progress(value):
         nonlocal partial
-        partial=_redact(value,key);store._set_live(sid,partial)
+        redacted = _redact(value, key)
+        if redacted != partial:
+            partial = redacted
+            store._set_live(sid, partial)
     with store._LOCK:
         store._CANCEL.clear()
         try:
@@ -393,6 +553,8 @@ def send(sid, text, attachments_json, settings_json, api_key):
             if saved:store._message(sid,'error',msg)
             result={'ok':False,'error':msg,'not_submitted':not saved}
         finally:
+            with store._LAST_LIVE_LOCK:
+                store._LAST_LIVE.pop(sid, None)
             with store._db() as db:
                 db.execute('DELETE FROM live_progress WHERE session_id=?',(sid,))
                 db.execute('DELETE FROM preferences WHERE key=?',('subagents:'+sid,))

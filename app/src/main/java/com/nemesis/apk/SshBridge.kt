@@ -50,6 +50,7 @@ object SshBridge {
         prefs().edit().putString("host",endpoint.host).putInt("port",endpoint.port).putString("user",endpoint.user)
             .putString("fingerprint",retained)
             .putString("secret", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit()
+        resetPool()
     }
     private fun password(): String {
         val raw = Base64.decode(prefs().getString("secret", ""), Base64.NO_WRAP)
@@ -61,6 +62,7 @@ object SshBridge {
     @Synchronized fun clear() {
         terminals.values.toList().forEach { it.channel.disconnect(); it.session.disconnect() }
         terminals.clear()
+        resetPool()
         check(prefs().edit().clear().commit()) { "Impossible de supprimer la configuration SSH." }
     }
 
@@ -101,6 +103,8 @@ object SshBridge {
         val session = jsch.getSession(config.getString("user"), config.getString("host"), config.getInt("port"))
         session.setPassword(password()); session.setConfig("StrictHostKeyChecking", "yes")
         session.setConfig("PreferredAuthentications", "password,keyboard-interactive")
+        session.setServerAliveInterval(30_000)
+        session.setServerAliveCountMax(2)
         session.connect(15_000)
         if(fingerprint.isEmpty()) {
             if(observedFingerprint.isBlank() || !prefs().edit().putString("fingerprint",observedFingerprint).commit()) {
@@ -108,6 +112,56 @@ object SshBridge {
             }
         }
         return session
+    }
+
+    private var pooledSession: com.jcraft.jsch.Session? = null
+    private var poolVersion: Long = 0L
+
+    @Synchronized private fun resetPool() {
+        poolVersion++
+        try { pooledSession?.disconnect() } catch (_: Exception) {}
+        pooledSession = null
+    }
+
+    @Synchronized private fun borrowPooled(): Pair<com.jcraft.jsch.Session, Long> {
+        val existing = pooledSession
+        if (existing != null && existing.isConnected) {
+            return existing to poolVersion
+        }
+        if (existing != null) {
+            try { existing.disconnect() } catch (_: Exception) {}
+            pooledSession = null
+        }
+        val fresh = connect()
+        pooledSession = fresh
+        return fresh to poolVersion
+    }
+
+    @Synchronized private fun dropPooledIfCurrent(session: com.jcraft.jsch.Session, version: Long) {
+        if (poolVersion == version && pooledSession === session) {
+            pooledSession = null
+            try { session.disconnect() } catch (_: Exception) {}
+        } else {
+            try { session.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    internal fun <T> withPooledSession(block: (com.jcraft.jsch.Session) -> T): T {
+        val (first, firstVer) = borrowPooled()
+        return try {
+            block(first)
+        } catch (e: com.jcraft.jsch.JSchException) {
+            dropPooledIfCurrent(first, firstVer)
+            val (retry, retryVer) = borrowPooled()
+            try {
+                block(retry)
+            } catch (e2: Exception) {
+                if (e2 is com.jcraft.jsch.JSchException || !retry.isConnected) {
+                    dropPooledIfCurrent(retry, retryVer)
+                }
+                throw e2
+            }
+        }
     }
 
 
@@ -182,100 +236,110 @@ object SshBridge {
     }
 
     @JvmStatic fun execute(command: String, timeoutSeconds: Int): String {
-        val config = details(); var session: com.jcraft.jsch.Session? = null
-        var channel: com.jcraft.jsch.ChannelExec? = null
+        val config = details()
         return try {
             require(config.optBoolean("configured")) { "Configurez d'abord un serveur SSH ou Termux dans Réglages." }
             require(command.isNotBlank()) { "Commande vide" }
-            session = connect()
-            channel = session.openChannel("exec") as com.jcraft.jsch.ChannelExec
-            channel.setCommand(command)
-            val bytes = ByteArrayOutputStream()
-            val outputLimit = 512 * 1024
-            val outputTruncated = java.util.concurrent.atomic.AtomicBoolean(false)
-            val capped = object : OutputStream() {
-                @Synchronized override fun write(b: Int) {
-                    if (bytes.size() < outputLimit) bytes.write(b) else outputTruncated.set(true)
-                }
-                @Synchronized override fun write(b: ByteArray, off: Int, len: Int) {
-                    val keep = (outputLimit - bytes.size()).coerceAtLeast(0).coerceAtMost(len)
-                    if (keep > 0) bytes.write(b, off, keep)
-                    if (keep < len) outputTruncated.set(true)
-                }
+            withPooledSession { session ->
+                var channel: com.jcraft.jsch.ChannelExec? = null
+                try {
+                    channel = session.openChannel("exec") as com.jcraft.jsch.ChannelExec
+                    channel.setCommand(command)
+                    val bytes = ByteArrayOutputStream()
+                    val outputLimit = 512 * 1024
+                    val outputTruncated = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val capped = object : OutputStream() {
+                        @Synchronized override fun write(b: Int) {
+                            if (bytes.size() < outputLimit) bytes.write(b) else outputTruncated.set(true)
+                        }
+                        @Synchronized override fun write(b: ByteArray, off: Int, len: Int) {
+                            val keep = (outputLimit - bytes.size()).coerceAtLeast(0).coerceAtMost(len)
+                            if (keep > 0) bytes.write(b, off, keep)
+                            if (keep < len) outputTruncated.set(true)
+                        }
+                    }
+                    channel.setOutputStream(capped); channel.setErrStream(capped); channel.connect(15_000)
+                    val until = System.currentTimeMillis() + timeoutSeconds.coerceAtLeast(1).toLong() * 1000L
+                    var waitMs = 15L
+                    while (!channel.isClosed && System.currentTimeMillis() < until) {
+                        Thread.sleep(waitMs)
+                        if (waitMs < 50L) waitMs = (waitMs + 10L).coerceAtMost(50L)
+                    }
+                    if (!channel.isClosed) JSONObject().put("success",false).put("error","Délai SSH dépassé ; la commande distante peut continuer.")
+                    else JSONObject().put("success",channel.exitStatus == 0).put("exit_code",channel.exitStatus)
+                        .put("output", bytes.toString("UTF-8")).put("truncated", outputTruncated.get())
+                } finally { channel?.disconnect() }
             }
-            channel.setOutputStream(capped); channel.setErrStream(capped); channel.connect(15_000)
-            val until = System.currentTimeMillis() + timeoutSeconds.coerceAtLeast(1).toLong() * 1000L
-            while (!channel.isClosed && System.currentTimeMillis() < until) Thread.sleep(100)
-            if (!channel.isClosed) JSONObject().put("success",false).put("error","Délai SSH dépassé ; la commande distante peut continuer.")
-            else JSONObject().put("success",channel.exitStatus == 0).put("exit_code",channel.exitStatus)
-                .put("output", bytes.toString("UTF-8")).put("truncated", outputTruncated.get())
         } catch (e: Exception) {
             JSONObject().put("success",false).put("error", "SSH : " + (e.message ?: e.javaClass.simpleName))
-        } finally { channel?.disconnect(); session?.disconnect() }
-        .toString()
+        }.toString()
     }
     @JvmStatic fun download(remote: String, local: String): String {
-        var session: com.jcraft.jsch.Session? = null
-        var channel: com.jcraft.jsch.ChannelSftp? = null
         val destination = java.io.File(local)
         var temp: java.io.File? = null
         return try {
             require(remote.isNotBlank() && remote.length <= 1000) { "Chemin distant invalide" }
-            session = connect()
-            channel = session.openChannel("sftp") as com.jcraft.jsch.ChannelSftp
-            channel.connect(15_000)
-            val attrs = channel.stat(remote)
-            require(!attrs.isDir && attrs.size >= 0) { "Fichier distant absent ou dossier" }
-            val parent = destination.parentFile ?: throw IllegalArgumentException("Dossier local invalide")
-            check(parent.exists() || parent.mkdirs()) { "Dossier local inaccessible" }
-            temp = java.io.File.createTempFile(".nemesis-transfer-", ".part", parent)
-            channel.get(remote, temp.absolutePath)
-            check(temp.length() == attrs.size) { "Transfert incomplet" }
-            check(temp.renameTo(destination)) { "Impossible de placer le fichier transféré" }
-            JSONObject().put("success",true).put("size",destination.length())
+            withPooledSession { session ->
+                var channel: com.jcraft.jsch.ChannelSftp? = null
+                try {
+                    channel = session.openChannel("sftp") as com.jcraft.jsch.ChannelSftp
+                    channel.connect(15_000)
+                    val attrs = channel.stat(remote)
+                    require(!attrs.isDir && attrs.size >= 0) { "Fichier distant absent ou dossier" }
+                    val parent = destination.parentFile ?: throw IllegalArgumentException("Dossier local invalide")
+                    check(parent.exists() || parent.mkdirs()) { "Dossier local inaccessible" }
+                    temp = java.io.File.createTempFile(".nemesis-transfer-", ".part", parent)
+                    channel.get(remote, temp!!.absolutePath)
+                    check(temp!!.length() == attrs.size) { "Transfert incomplet" }
+                    check(temp!!.renameTo(destination)) { "Impossible de placer le fichier transféré" }
+                    JSONObject().put("success",true).put("size",destination.length())
+                } finally { channel?.disconnect() }
+            }
         } catch (e: Exception) {
             JSONObject().put("success",false).put("error","SSH transfert : " + (e.message ?: e.javaClass.simpleName))
-        } finally { temp?.delete(); channel?.disconnect(); session?.disconnect() }.toString()
+        } finally { temp?.delete() }.toString()
     }
 
     /** Synchronise a skill folder to an explicitly named remote SSH directory. */
     @JvmStatic fun uploadDirectory(local: String, remote: String): String {
-        var session: com.jcraft.jsch.Session? = null
-        var channel: com.jcraft.jsch.ChannelSftp? = null
         return try {
             val root=java.io.File(local).canonicalFile
             require(root.isDirectory && java.io.File(root,"SKILL.md").isFile) { "Dossier de skill invalide" }
             require(remote.startsWith("/") && remote.split('/').none { it == ".." } && remote.none { it.code < 32 }) { "Chemin distant absolu requis" }
-            session = connect(); channel = session.openChannel("sftp") as com.jcraft.jsch.ChannelSftp; channel.connect(15_000)
-            val sftp=channel
-            fun mkdirs(path:String) {
-                var part=""
-                for(segment in path.split('/').filter { it.isNotBlank() && it != "." }) {
-                    part += "/" + segment
-                    try { val a=sftp.stat(part); check(a.isDir) { "Le chemin distant existe sans être un dossier" } }
-                    catch(e:com.jcraft.jsch.SftpException) { if(e.id != com.jcraft.jsch.ChannelSftp.SSH_FX_NO_SUCH_FILE) throw e; sftp.mkdir(part) }
-                }
-            }
-            val dest=remote.trimEnd('/'); require(dest.isNotEmpty()) { "Racine distante interdite" }; mkdirs(dest)
-            var count=0
-            root.walkTopDown().forEach { entry ->
-                if (entry != root) {
-                    require(!java.nio.file.Files.isSymbolicLink(entry.toPath())) { "Lien symbolique interdit dans le skill" }
-                    val resolved=entry.canonicalFile
-                    require(resolved.path.startsWith(root.path+java.io.File.separator)) { "Chemin de skill hors dossier" }
-                    val rel=entry.relativeTo(root).path.replace(java.io.File.separatorChar, '/')
-                    val target="$dest/$rel"
-                    if(entry.isDirectory) mkdirs(target) else if(entry.isFile) {
-                        mkdirs(target.substringBeforeLast('/'))
-                        entry.inputStream().use { input -> sftp.put(input,target) }
-                        if(entry.canExecute()) try { sftp.chmod(493,target) } catch(_:Exception) {}
-                        count++
+            withPooledSession { session ->
+                var channel: com.jcraft.jsch.ChannelSftp? = null
+                try {
+                    channel = session.openChannel("sftp") as com.jcraft.jsch.ChannelSftp; channel.connect(15_000)
+                    val sftp=channel
+                    fun mkdirs(path:String) {
+                        var part=""
+                        for(segment in path.split('/').filter { it.isNotBlank() && it != "." }) {
+                            part += "/" + segment
+                            try { val a=sftp.stat(part); check(a.isDir) { "Le chemin distant existe sans être un dossier" } }
+                            catch(e:com.jcraft.jsch.SftpException) { if(e.id != com.jcraft.jsch.ChannelSftp.SSH_FX_NO_SUCH_FILE) throw e; sftp.mkdir(part) }
+                        }
                     }
-                }
+                    val dest=remote.trimEnd('/'); require(dest.isNotEmpty()) { "Racine distante interdite" }; mkdirs(dest)
+                    var count=0
+                    root.walkTopDown().forEach { entry ->
+                        if (entry != root) {
+                            require(!java.nio.file.Files.isSymbolicLink(entry.toPath())) { "Lien symbolique interdit dans le skill" }
+                            val resolved=entry.canonicalFile
+                            require(resolved.path.startsWith(root.path+java.io.File.separator)) { "Chemin de skill hors dossier" }
+                            val rel=entry.relativeTo(root).path.replace(java.io.File.separatorChar, '/')
+                            val target="$dest/$rel"
+                            if(entry.isDirectory) mkdirs(target) else if(entry.isFile) {
+                                mkdirs(target.substringBeforeLast('/'))
+                                entry.inputStream().use { input -> sftp.put(input,target) }
+                                if(entry.canExecute()) try { sftp.chmod(493,target) } catch(_:Exception) {}
+                                count++
+                            }
+                        }
+                    }
+                    JSONObject().put("success",true).put("remote_path",dest).put("files",count)
+                } finally { channel?.disconnect() }
             }
-            JSONObject().put("success",true).put("remote_path",dest).put("files",count)
-        } catch(e:Exception) { JSONObject().put("success",false).put("error","SSH skill : " + (e.message ?: e.javaClass.simpleName)) }
-        finally { channel?.disconnect(); session?.disconnect() }.toString()
+        } catch(e:Exception) { JSONObject().put("success",false).put("error","SSH skill : " + (e.message ?: e.javaClass.simpleName)) }.toString()
     }
 
 }

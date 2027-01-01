@@ -1041,12 +1041,17 @@ class MainActivity : Activity() {
     }
     private fun showMcpServers() {
         val servers=JSONArray(py.callAttr("mcp_servers").toString())
-        sheet("Serveurs MCP", "Outils distants : HTTP Streamable ou processus stdio sur le serveur SSH configuré.") { body, dialog ->
+        sheet("Serveurs MCP", "Outils distants ou locaux : HTTP Streamable, stdio via SSH ou stdio local dans Linux embarqué.") { body, dialog ->
             body.addView(action("＋  Ajouter un serveur",pale,primary) { dialog.dismiss(); addMcpServer() }); body.addView(gap(10))
             if(servers.length()==0) body.addView(label("Aucun serveur configuré.",14f,muted))
             for(i in 0 until servers.length()) {
                 val server=servers.getJSONObject(i); val name=server.optString("name"); val id=server.optString("id")
-                body.addView(sheetRow(name,if(server.optString("transport")=="http") "HTTP Streamable" else "Stdio via SSH") { dialog.dismiss(); mcpServerOptions(id,name) }); body.addView(gap(8))
+                val trLabel = when (server.optString("transport")) {
+                    "http" -> "HTTP Streamable"
+                    "local_stdio" -> "Stdio local (Linux)"
+                    else -> "Stdio via SSH"
+                }
+                body.addView(sheetRow(name,trLabel) { dialog.dismiss(); mcpServerOptions(id,name) }); body.addView(gap(8))
             }
         }
     }
@@ -1054,14 +1059,18 @@ class MainActivity : Activity() {
         sheet("Ajouter un serveur MCP", "Les outils MCP agissent sans confirmation. HTTP non chiffré expose les données ; ne mettez pas de secret dans une commande ou une URL.") { body, dialog ->
             val name=formField("Nom du serveur",prefillName)
             val transport=Spinner(this).apply {
-                adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("HTTP Streamable","Stdio via SSH"))
+                adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("HTTP Streamable","Stdio via SSH","Stdio local (Linux)"))
                 contentDescription="Transport MCP"
             }
             val target=formField("URL HTTP(S) ou commande stdio",prefillUrl,multiline=true)
             val secret=formField("Jeton Bearer HTTP facultatif",secret=true)
             body.addView(name); body.addView(gap(8)); body.addView(transport); body.addView(gap(8)); body.addView(target); body.addView(gap(8)); body.addView(secret); body.addView(gap(14))
             body.addView(action("Enregistrer",primary,StudioDesign.onClay) {
-                val kind=if(transport.selectedItemPosition==0) "http" else "ssh_stdio"
+                val kind = when (transport.selectedItemPosition) {
+                    0 -> "http"
+                    2 -> "local_stdio"
+                    else -> "ssh_stdio"
+                }
                 val result=JSONObject(py.callAttr("mcp_save",name.text.toString(),kind,target.text.toString()).toString())
                 if(result.optBoolean("ok")) {
                     val id=result.getString("id")
@@ -1391,7 +1400,9 @@ class MainActivity : Activity() {
                 try {
                     chatLoader.execute {
                         val matches = try {
-                            JSONArray(py.callAttr("search_sessions", query, section, project ?: "").toString())
+                            val titleHits = JSONArray(py.callAttr("search_sessions", query, section, project ?: "").toString())
+                            if (titleHits.length() > 0 || query.trim().length < 2) titleHits
+                            else JSONArray(py.callAttr("search_messages", query, 40).toString())
                         } catch (_: Throwable) { JSONArray() }
                         runOnUiThread { if (!isFinishing && !isDestroyed) cb(matches) }
                     }
@@ -1849,7 +1860,7 @@ class MainActivity : Activity() {
             body.addView(action("Annuler",Color.TRANSPARENT,muted) { dialog.dismiss() })
         }
     }
-    private fun bubble(role: String, text: String, sessionId: String? = null, messageId: Long = 0L, durationMs: Long? = null, initialRating: Int = 0, attachmentData: JSONArray? = null, showCopy: Boolean = false): View {
+    private fun bubble(role: String, text: String, sessionId: String? = null, messageId: Long = 0L, durationMs: Long? = null, initialRating: Int = 0, attachmentData: JSONArray? = null, showCopy: Boolean = false, tokensPerSec: Double? = null, outputTokens: Int? = null, genMs: Long? = null, tpsEstimated: Boolean = false): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = if (role == "user") Gravity.END else Gravity.START
@@ -1888,6 +1899,14 @@ class MainActivity : Activity() {
             if (text.length <= 8_000) {
                 if (isUser || isError) {
                     msg.text = text
+                    addView(msg)
+                } else if (CodeBlockRenderer.hasRichBlocks(text)) {
+                    CodeBlockRenderer.render(
+                        this@MainActivity, this, text, markdown,
+                        msg.textSize / resources.displayMetrics.scaledDensity,
+                        strong, StudioDesign.responseTypeface(),
+                        dp(5).toFloat()
+                    )
                 } else {
                     val md = markdown
                     if (md != null) {
@@ -1895,8 +1914,8 @@ class MainActivity : Activity() {
                     } else {
                         msg.text = text
                     }
+                    addView(msg)
                 }
-                addView(msg)
             } else {
                 val cuts = mutableListOf(0); var at = 0
                 while (at < text.length) {
@@ -1919,6 +1938,14 @@ class MainActivity : Activity() {
                 navigation.addView(previous, LinearLayout.LayoutParams(0, -2, 1f)); navigation.addView(next, LinearLayout.LayoutParams(0, -2, 1f)); addView(navigation)
                 display()
             }
+            if (isUser && sessionId != null && messageId > 0L) {
+                isLongClickable = true
+                setOnLongClickListener { v ->
+                    v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    showUserMessageOptions(sessionId, messageId, text)
+                    true
+                }
+            }
             if (isUser && attachmentData != null) {
                 for (i in 0 until attachmentData.length()) {
                     val item = attachmentData.optJSONObject(i) ?: continue
@@ -1926,7 +1953,7 @@ class MainActivity : Activity() {
                 }
             }
             if (isAssistant && sessionId != null && messageId > 0L && (showCopy || currentMode == "chat")) {
-                addView(assistantActionBar(sessionId, messageId, text, durationMs, initialRating))
+                addView(assistantActionBar(sessionId, messageId, text, durationMs, initialRating, tokensPerSec, outputTokens, genMs, tpsEstimated))
             }
         }
         val paneWidth = if (isWideLayout()) wideContentWidthPx() else resources.displayMetrics.widthPixels
@@ -1934,15 +1961,75 @@ class MainActivity : Activity() {
         row.addView(card, LinearLayout.LayoutParams(if (isAssistant) -1 else width, -2))
         return row
     }
-    private fun assistantActionBar(sessionId: String, messageId: Long, text: String, durationMs: Long?, initialRating: Int): View {
+    private fun showUserMessageOptions(sessionId: String, messageId: Long, text: String) {
+        sheet("Message", "Modifiez votre message pour relancer la réponse, ou créez une nouvelle branche.") { body, dialog ->
+            body.addView(action("Modifier et renvoyer", primary, StudioDesign.onClay) {
+                dialog.dismiss()
+                if (busySession != null) { toast("Attendez la fin de la réponse en cours"); return@action }
+                val edit = formField("Message", text, multiline = true)
+                sheet("Modifier le message", "Les messages suivants seront remplacés par la nouvelle réponse.") { eb, ed ->
+                    eb.addView(edit); eb.addView(gap(12))
+                    eb.addView(action("Renvoyer", primary, StudioDesign.onClay) {
+                        val updated = edit.text.toString().trim()
+                        if (updated.isEmpty()) { toast("Message vide"); return@action }
+                        val res = try { JSONObject(py.callAttr("truncate_from_message", sessionId, messageId).toString()) } catch (_: Exception) { JSONObject() }
+                        if (!res.optBoolean("ok")) { toast(res.optString("error", "Modification impossible")); return@action }
+                        ed.dismiss()
+                        drafts[sessionId] = ""
+                        JobRunner.start(applicationContext, sessionId, updated, "[]", updated, onUnsent = { err ->
+                            drafts[sessionId] = updated
+                            if (!isDestroyed && !isFinishing && currentSession == sessionId) { toast(err); showChat(sessionId) }
+                        })
+                        showChat(sessionId)
+                    })
+                }
+            }); body.addView(gap(8))
+            body.addView(action("Bifurquer la discussion ici", pale, primary) {
+                dialog.dismiss()
+                val res = try { JSONObject(py.callAttr("fork_session", sessionId, messageId).toString()) } catch (_: Exception) { JSONObject() }
+                if (res.optBoolean("ok")) { toast("Nouvelle branche créée"); showChat(res.getString("id")) }
+                else toast(res.optString("error", "Branche impossible"))
+            }); body.addView(gap(8))
+            body.addView(action("Copier", white, strong) {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Message", text))
+                toast("Message copié"); dialog.dismiss()
+            }.apply { background = touch(white, 13, line) })
+        }
+    }
+    private fun assistantActionBar(sessionId: String, messageId: Long, text: String, durationMs: Long?, initialRating: Int, tokensPerSec: Double? = null, outputTokens: Int? = null, genMs: Long? = null, tpsEstimated: Boolean = false): View {
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(4), 0, 0)
         }
         footer.addView(iconButton("copy", "Copier la réponse", muted) {
+            footer.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
             val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
             clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Réponse NEMESIS", text))
             toast("Réponse copiée")
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
+
+        footer.addView(iconButton("refresh", "Régénérer cette réponse", muted) {
+            footer.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            if (busySession != null) { toast("Attendez la fin de la tâche en cours"); return@iconButton }
+            sheet("Régénérer la réponse ?", "Relancer le dernier message utilisateur à partir de ce point.") { body, dialog ->
+                body.addView(action("Régénérer maintenant", primary, StudioDesign.onClay) {
+                    val res = try { JSONObject(py.callAttr("truncate_from_message", sessionId, messageId).toString()) } catch (_: Exception) { JSONObject() }
+                    val prompt = res.optString("prompt").trim()
+                    if (!res.optBoolean("ok") || prompt.isEmpty()) { toast("Impossible de relancer ce message"); dialog.dismiss(); return@action }
+                    dialog.dismiss()
+                    JobRunner.start(applicationContext, sessionId, prompt, "[]", prompt, onUnsent = { err ->
+                        drafts[sessionId] = prompt
+                        if (!isDestroyed && !isFinishing && currentSession == sessionId) { toast(err); showChat(sessionId) }
+                    })
+                    showChat(sessionId)
+                }); body.addView(gap(8))
+                body.addView(action("Bifurquer et régénérer", pale, primary) {
+                    val forked = try { JSONObject(py.callAttr("fork_session", sessionId, messageId).toString()) } catch (_: Exception) { JSONObject() }
+                    if (!forked.optBoolean("ok")) { toast(forked.optString("error", "Branche impossible")); dialog.dismiss(); return@action }
+                    dialog.dismiss(); toast("Branche créée"); showChat(forked.getString("id"))
+                })
+            }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         var rating = initialRating
@@ -1960,6 +2047,7 @@ class MainActivity : Activity() {
             badBtn.contentDescription = if (rating == -1) "Mauvaise réponse, sélectionné" else "Mauvaise réponse"
         }
         fun choose(value: Int) {
+            footer.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
             val next = if (rating == value) 0 else value
             val result = try { JSONObject(py.callAttr("rate_message", sessionId, messageId, next).toString()) } catch (_: Exception) { JSONObject() }
             if (result.optBoolean("ok")) { rating = next; refreshRatings() } else toast("Évaluation non enregistrée")
@@ -1995,7 +2083,55 @@ class MainActivity : Activity() {
             chip.addView(label(elapsed, 11.5f, muted).apply { contentDescription = "Durée : $elapsed" })
             footer.addView(chip)
         }
-        return footer
+        if (tokensPerSec != null && tokensPerSec > 0.0) {
+            val formattedTps = String.format(java.util.Locale.FRENCH, if (tokensPerSec >= 100.0) "%.0f" else "%.1f", tokensPerSec)
+            val prefix = if (tpsEstimated) "~" else ""
+            val speedText = "$prefix$formattedTps tok/s"
+            val speedBtn = FrameLayout(this).apply {
+                isClickable = true
+                isFocusable = true
+                minimumHeight = dp(48)
+                contentDescription = "Vitesse de génération : $speedText. Toucher pour les détails."
+                val pill = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    background = touch(pale, 10)
+                    addView(icon("zap", primary), LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginEnd = dp(3) })
+                    addView(label(speedText, 11f, primary, true).apply { maxLines = 1 })
+                }
+                addView(pill, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL).apply { marginStart = dp(4) })
+                setOnClickListener {
+                    val details = StringBuilder()
+                    details.append("Vitesse : ").append(speedText)
+                    if (tpsEstimated) details.append(" (estimée)")
+                    if (outputTokens != null && outputTokens > 0) {
+                        details.append("\nTokens générés : ").append(outputTokens)
+                        details.append(if (tpsEstimated) " (estimés)" else " (mesurés)")
+                    }
+                    if (genMs != null && genMs > 0L) {
+                        val genSec = String.format(java.util.Locale.FRENCH, "%.2f", genMs / 1000.0)
+                        details.append("\nTemps de génération : ").append(genSec).append(" s")
+                    }
+                    if (durationMs != null && durationMs > 0L) {
+                        val totSec = (durationMs + 500) / 1000
+                        val elapsedTot = if (totSec < 60) "${totSec} s" else "${totSec / 60} min ${totSec % 60} s"
+                        details.append("\nDurée totale du tour : ").append(elapsedTot)
+                    }
+                    android.app.AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Vitesse de génération")
+                        .setMessage(details.toString())
+                        .setPositiveButton("Fermer", null)
+                        .show()
+                }
+            }
+            footer.addView(speedBtn, LinearLayout.LayoutParams(-2, dp(48)))
+        }
+        return HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(footer, FrameLayout.LayoutParams(-2, -2))
+        }
     }
     private fun legacyMemoryTool(raw: String): View? {
         val v = try { JSONObject(raw) } catch (_: Exception) { return null }
@@ -2071,6 +2207,32 @@ class MainActivity : Activity() {
         val sessionTitle = session.optString("title").ifBlank { "Nouvelle discussion" }
         val engineCaption = InferenceStore.activeModelLabel(this)
         root.addView(topBar(sessionTitle, modeName(currentMode) + " · " + engineCaption)); root.addView(separator())
+        val telemetryBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(2), dp(14), dp(2))
+            visibility = View.GONE
+        }
+        val contextChip = label("", 11f, muted, true).apply {
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = touch(pale, 10)
+            visibility = View.GONE
+            isClickable = true; isFocusable = true
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+        }
+        val bgChip = label("", 11f, primary, true).apply {
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = touch(pale, 10)
+            visibility = View.GONE
+            isClickable = true; isFocusable = true
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+        }
+        telemetryBar.addView(contextChip)
+        telemetryBar.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
+        telemetryBar.addView(bgChip)
+        root.addView(telemetryBar, LinearLayout.LayoutParams(if (isWideLayout()) wideContentWidthPx() else -1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL })
         val scroll = TranscriptScroll(this); scroll.id = R.id.chat_timeline
         val body = column().apply { setPadding(dp(18), dp(14), dp(18), dp(18)) }; scroll.addView(body)
         val scrollLayer = FrameLayout(this); scrollLayer.addView(scroll, FrameLayout.LayoutParams(-1, -1))
@@ -2128,25 +2290,31 @@ class MainActivity : Activity() {
             }
             addView(gap(20))
 
-            // Mode segmented switch (Agent / Code).
+            // Mode segmented switch (Agent / Code), centered with balanced equal-width tabs.
             val modeSwitch = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
                 background = shape(surfaceWarm, 99, line)
                 setPadding(dp(4), dp(4), dp(4), dp(4))
             }
             fun modeTab(key: String, title: String, glyph: String): View {
                 val active = currentMode == key
                 return LinearLayout(this@MainActivity).apply {
-                    gravity = Gravity.CENTER; minimumHeight = dp(40); setPadding(dp(16), dp(6), dp(16), dp(6))
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    minimumHeight = dp(48)
+                    minimumWidth = dp(116)
+                    setPadding(dp(20), dp(8), dp(20), dp(8))
                     background = touch(if (active) white else Color.TRANSPARENT, 99, if (active) line else null)
                     isClickable = true; isFocusable = true; contentDescription = "Mode $title"
                     addView(icon(glyph, if (active) primary else muted), LinearLayout.LayoutParams(dp(15), dp(15)).apply { marginEnd = dp(6) })
-                    addView(label(title, 13.5f, if (active) strong else muted, active))
+                    addView(label(title, 13.5f, if (active) strong else muted, active).apply { maxLines = 1 })
                     setOnClickListener { if (!active) showHome(key, currentProjectId) }
                 }
             }
-            modeSwitch.addView(modeTab("work", "Agent", "agent"))
-            modeSwitch.addView(modeTab("code", "Code", "code"))
-            addView(modeSwitch)
+            modeSwitch.addView(modeTab("work", "Agent", "agent"), LinearLayout.LayoutParams(-2, dp(48)))
+            modeSwitch.addView(modeTab("code", "Code", "code"), LinearLayout.LayoutParams(-2, dp(48)))
+            addView(modeSwitch, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.CENTER_HORIZONTAL })
             addView(gap(24))
 
             val suggestions = if (currentMode == "code") listOf(
@@ -2219,11 +2387,15 @@ class MainActivity : Activity() {
                 val rec = records[k] ?: continue; val role = rec.getString("role"); val txt = rec.optString("text"); val g = groups[rec.optLong("turn")]; val kind = kinds[k]; val final = kind == "answer" && g?.optLong("last_answer") == k
                 val files = if (modern && final) g?.optJSONArray("files") else null
                 val showActions = kind == "answer" && (!active || k != last?.optLong("id"))
-                val signature = "$role/$kind/$showActions/${k == copyKey}/${StudioDesign.isDark}/${StudioDesign.serifResponses}/${files?.toString().orEmpty()}" + (if (role == "tool") txt else "")
+                val tpsVal = if (rec.isNull("tokens_per_sec")) null else rec.optDouble("tokens_per_sec").takeIf { !it.isNaN() && it > 0.0 }
+                val outTok = if (rec.isNull("output_tokens")) null else rec.optInt("output_tokens").takeIf { it > 0 }
+                val genMsVal = if (rec.isNull("gen_ms")) null else rec.optLong("gen_ms").takeIf { it > 0L }
+                val tpsEst = rec.optInt("tps_estimated", 0) != 0
+                val signature = "$role/$kind/$showActions/${k == copyKey}/${tpsVal ?: ""}/${StudioDesign.isDark}/${StudioDesign.serifResponses}/${files?.toString().orEmpty()}" + (if (role == "tool") txt else "")
                 if (rendered[k] == signature) continue
                 rendered[k] = signature; slot.removeAllViews(); val duration = if (rec.isNull("duration_ms")) null else rec.optLong("duration_ms")
                 if (role == "tool") { legacyMemoryTool(txt)?.let { slot.addView(it); slot.addView(gap(5)) }; continue }
-                slot.addView(bubble(role, txt, id, k, duration, rec.optInt("rating"), rec.optJSONArray("attachments"), showActions))
+                slot.addView(bubble(role, txt, id, k, duration, rec.optInt("rating"), rec.optJSONArray("attachments"), showActions, tpsVal, outTok, genMsVal, tpsEst))
                 if (modern && kind == "unconfirmed") slot.addView(label("Aucune création de fichier enregistrée après cette annonce.", 12f, muted))
                 if (files != null && files.length() > 0) {
                     slot.addView(gap(8))
@@ -2293,12 +2465,41 @@ class MainActivity : Activity() {
                             val changed=force || py.callAttr("message_revision",id).toString().toLong()!=old
                             val delta=if(changed)JSONObject(py.callAttr("timeline_delta",id,after,pend,true).toString())else null
                             val text=if(finished)JSONObject() else JSONObject(py.callAttr("live_progress",id,12_000).toString())
-                            Pair(delta,text)
+                            val ctxJson=try { JSONObject(py.callAttr("get_session_context",id).toString()) } catch (_: Exception) { JSONObject() }
+                            val bgJson=try { JSONObject(py.callAttr("active_background_jobs",id).toString()) } catch (_: Exception) { JSONObject() }
+                            listOf(delta,text,ctxJson,bgJson)
                         }catch(_:Exception){null}
                         handler.post apply@{
                             if(!current() || keepExcerpt(this))return@apply
                             if(snapshot==null){if(!finished || working)handler.postDelayed(this,700);return@apply}
-                            val (delta,progress)=snapshot;scroll.beforeChange()
+                            val delta=snapshot[0];val progress=snapshot[1]!!;val ctxJson=snapshot[2]!!;val bgJson=snapshot[3]!!
+                            val ctxTok=ctxJson.optInt("tokens",0);val ctxLim=ctxJson.optInt("limit",0)
+                            if(ctxTok>0 && ctxLim>0){
+                                val pct=(ctxJson.optDouble("ratio",0.0)*100.0).toInt().coerceIn(0,100)
+                                val tokK=if(ctxTok>=1000) "${ctxTok/1000}k" else "$ctxTok"
+                                val limK=if(ctxLim>=1000) "${ctxLim/1000}k" else "$ctxLim"
+                                contextChip.text="Contexte : $tokK / $limK ($pct%)"
+                                contextChip.setTextColor(if(pct>=85) danger else if(pct>=65) warning else muted)
+                                contextChip.visibility=View.VISIBLE
+                                contextChip.setOnClickListener {
+                                    val comp=ctxJson.optInt("compacted",0)
+                                    val outTok=ctxJson.optInt("output_tokens",0)
+                                    val mdl=ctxJson.optString("model")
+                                    val details="Estimation contexte : $ctxTok / $ctxLim tokens ($pct%)" +
+                                        (if(outTok>0) "\nTokens générés ce tour : $outTok" else "") +
+                                        (if(comp>0) "\nCompactions auto : $comp" else "") +
+                                        (if(mdl.isNotBlank()) "\nModèle : $mdl" else "")
+                                    android.app.AlertDialog.Builder(this@MainActivity).setTitle("Contexte de la session").setMessage(details).setPositiveButton("Fermer",null).show()
+                                }
+                            } else { contextChip.visibility=View.GONE }
+                            val bgCount=bgJson.optInt("count",0)
+                            if(bgCount>0){
+                                bgChip.text="$bgCount tâche${if(bgCount>1) "s" else ""} en arrière-plan"
+                                bgChip.visibility=View.VISIBLE
+                                bgChip.setOnClickListener { showActiveBackgroundJobsSheet(id, bgJson.optJSONArray("jobs") ?: JSONArray()) }
+                            } else { bgChip.visibility=View.GONE }
+                            telemetryBar.visibility=if(contextChip.visibility==View.VISIBLE || bgChip.visibility==View.VISIBLE) View.VISIBLE else View.GONE
+                            scroll.beforeChange()
                             if(delta!=null && delta.optBoolean("ok")){
                                 val newRows=delta.optJSONArray("messages")?:JSONArray();bindRows(delta);revision=delta.optLong("messages_revision");catchUp=delta.optBoolean("more")
                                 if((0 until newRows.length()).any{newRows.getJSONObject(it).optString("role")=="user"})draftUser?.visibility=View.GONE
@@ -2310,7 +2511,9 @@ class MainActivity : Activity() {
                             if(!finished && !active){handler.post(this);return@apply}
                             if(finished && !active && !catchUp){
                                 eagleSpinner.isWorking=false
-                                workPanel.visibility=View.GONE;syncControls();if(working){JobRunner.takeError()?.let{toast(it)};working=false
+                                workPanel.visibility=View.GONE;syncControls();if(working){
+                                    scroll.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                    JobRunner.takeError()?.let{toast(it)};working=false
                                     if(uncertain!=0 && InferenceStore.engine(this@MainActivity)==InferenceStore.NEM)showChat(id)
                                 };return@apply
                             }
@@ -2323,13 +2526,25 @@ class MainActivity : Activity() {
                                 // Plain live text avoids reparsing incomplete Markdown and laying out tables on every token.
                                 last=partial;live.text=partial;live.visibility=if(partial.isBlank())View.GONE else View.VISIBLE
                             }
-                            handler.postDelayed(this,if(catchUp)0L else if(last.length>9000)550L else 220L)
+                            handler.postDelayed(this,if(catchUp)0L else if(last.length>9000)600L else 380L)
                         }
                     }}catch(_:java.util.concurrent.RejectedExecutionException){}
                 }
             }
+            LiveProgressBridge.register(id) {
+                if (current()) {
+                    handler.removeCallbacks(update)
+                    handler.post(update)
+                }
+            }
             scroll.post(update)
-            scroll.addOnAttachStateChangeListener(object:View.OnAttachStateChangeListener{override fun onViewAttachedToWindow(v:View){};override fun onViewDetachedFromWindow(v:View){handler.removeCallbacks(update)}})
+            scroll.addOnAttachStateChangeListener(object:View.OnAttachStateChangeListener{
+                override fun onViewAttachedToWindow(v:View){}
+                override fun onViewDetachedFromWindow(v:View){
+                    LiveProgressBridge.unregister(id)
+                    handler.removeCallbacks(update)
+                }
+            })
         }
         val short = resources.configuration.screenHeightDp < 460
         val compose = column().apply {
@@ -4274,15 +4489,24 @@ class MainActivity : Activity() {
             }
             "appearance" -> {
                 settingsSection(body, "THÈME & LECTURE") { g ->
-                    val darkSwitch = Switch(this).apply {
-                        isChecked = StudioDesign.isDark; contentDescription = "Activer le mode sombre"
-                        setOnCheckedChangeListener { _, checked ->
-                            StudioDesign.setDarkMode(this@MainActivity, checked)
-                            syncProfileToCloud()
-                            applyThemeAndRebuild { showSettingsCategory("appearance") }
+                    val modeText = when (StudioDesign.themeMode) {
+                        "dark" -> "Sombre (bleu nuit)"
+                        "system" -> "Automatique (système)"
+                        else -> "Clair (bleu ciel)"
+                    }
+                    settingsRow(g, if (StudioDesign.isDark) "moon" else "sun", "Apparence", modeText) {
+                        sheet("Choisir le thème", "Adaptez NEMESIS à votre environnement.") { sb, sd ->
+                            listOf("light" to "Clair (bleu ciel)", "dark" to "Sombre (bleu nuit)", "system" to "Suivre le système").forEach { (key, lbl) ->
+                                sb.addView(action(if (StudioDesign.themeMode == key) "✓  $lbl" else lbl, if (StudioDesign.themeMode == key) pale else white, if (StudioDesign.themeMode == key) primary else strong) {
+                                    StudioDesign.setThemeMode(this@MainActivity, key)
+                                    syncProfileToCloud()
+                                    sd.dismiss()
+                                    applyThemeAndRebuild { showSettingsCategory("appearance") }
+                                }.apply { if (StudioDesign.themeMode != key) background = touch(white, 13, line) })
+                                sb.addView(gap(8))
+                            }
                         }
                     }
-                    settingsRow(g, if (StudioDesign.isDark) "moon" else "sun", "Mode sombre", if (StudioDesign.isDark) "Thème bleu nuit actif" else "Thème bleu clair actif", trailing = darkSwitch)
                     val serifSwitch = Switch(this).apply {
                         isChecked = StudioDesign.serifResponses; contentDescription = "Police serif pour les réponses"
                         setOnCheckedChangeListener { _, checked ->
@@ -5034,15 +5258,50 @@ class MainActivity : Activity() {
             }.apply { minimumHeight = dp(48) })
         }
     }
-    private fun showMemory() {
+    private fun showActiveBackgroundJobsSheet(sessionId: String, jobs: JSONArray) {
+        sheet("Tâches en arrière-plan", "Commandes actives lancées par l’agent dans Linux.") { body, dialog ->
+            if (jobs.length() == 0) {
+                body.addView(label("Aucune tâche active.", 14f, muted))
+                return@sheet
+            }
+            for (i in 0 until jobs.length()) {
+                val job = jobs.optJSONObject(i) ?: continue
+                val jid = job.optString("job_id")
+                val cmd = job.optString("command")
+                val elapsed = job.optInt("elapsed_s", 0)
+                val rowCard = column().apply {
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = shape(pale, 14, line)
+                    addView(label(cmd.ifBlank { jid }, 13f, strong, true).apply { maxLines = 2 })
+                    addView(gap(4))
+                    addView(label("ID : $jid · ${elapsed} s", 11.5f, muted))
+                    addView(gap(8))
+                    val btns = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                    btns.addView(action("Logs", white, primary) {
+                        val res = try { JSONObject(py.callAttr("bg_logs_preview", jid).toString()) } catch (_: Exception) { JSONObject() }
+                        val logText = res.optString("log_tail", res.optString("output", "Aucun log disponible.")).take(4000)
+                        android.app.AlertDialog.Builder(this@MainActivity).setTitle("Logs : $jid").setMessage(logText).setPositiveButton("Fermer", null).show()
+                    }.apply { background = touch(white, 10, line) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+                    btns.addView(action("Arrêter", dangerTint, danger) {
+                        try { py.callAttr("bg_stop_job", jid) } catch (_: Exception) {}
+                        toast("Arrêt demandé pour $jid")
+                        dialog.dismiss()
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                    addView(btns)
+                }
+                body.addView(rowCard); body.addView(gap(10))
+            }
+        }
+    }
+    private fun showMemory(filterCategory: String = "", searchQuery: String = "") {
         screen = "memory"; currentSession = null; frame()
-        root.addView(topBar("Mémoire", "Préférences personnelles")); root.addView(separator())
+        root.addView(topBar("Mémoire", "Mémoire cognitive & recherche FTS5")); root.addView(separator())
         val (_, body) = scrollArea(18); body.addView(gap(6))
         body.addView(eyebrow("PERSONNALISATION"))
         body.addView(gap(6))
         body.addView(displayTitle("Mémoire", 30f))
         body.addView(gap(6))
-        body.addView(label("NEMESIS retient vos préférences utiles pour personnaliser chaque nouvelle discussion. Vous gardez le contrôle total.", 14f, muted))
+        body.addView(label("NEMESIS retient vos préférences, projets et habitudes de façon autonome et recherche les notes pertinentes grâce à l’index FTS5.", 14f, muted))
         body.addView(gap(16))
         val prefs = try { JSONObject(py.callAttr("get_preferences").toString()) } catch (_: Exception) { JSONObject() }
         val row = LinearLayout(this).apply {
@@ -5054,24 +5313,63 @@ class MainActivity : Activity() {
         row.addView(column().apply {
             addView(label("Mémoire automatique", 15f, strong, true))
             addView(gap(2))
-            addView(label("Appliquer vos souvenirs aux nouveaux fils", 12f, muted))
+            addView(label("Apprendre et appliquer vos souvenirs", 12f, muted))
         }, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(Switch(this).apply {
             isChecked = prefs.optBoolean("memory_enabled", true); contentDescription = "Utiliser la mémoire"
             setOnCheckedChangeListener { _, checked -> try { py.callAttr("save_preferences", prefs.optString("custom_instructions"), checked) } catch (_: Exception) {} }
         })
         body.addView(row); body.addView(gap(12))
-        body.addView(action("＋  Ajouter un souvenir", primary, StudioDesign.onClay) { addMemorySheet() }); body.addView(gap(18))
-        val memories = try { JSONArray(py.callAttr("list_memory").toString()) } catch (_: Exception) { JSONArray() }
+        val topBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        topBtns.addView(action("＋  Ajouter", primary, StudioDesign.onClay) { addMemorySheet() }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        topBtns.addView(action("Nettoyer doublons", pale, primary) {
+            val res = try { JSONObject(py.callAttr("consolidate_memory").toString()) } catch (_: Exception) { JSONObject() }
+            val rem = res.optInt("removed", 0)
+            toast(if (rem > 0) "$rem doublon${if (rem > 1) "s" else ""} fusionné${if (rem > 1) "s" else ""}" else "Aucun doublon détecté")
+            showMemory(filterCategory, searchQuery)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        body.addView(topBtns); body.addView(gap(12))
+
+        val searchBox = formField("Rechercher dans la mémoire…", searchQuery)
+        searchBox.setOnEditorActionListener { _, _, _ ->
+            showMemory(filterCategory, searchBox.text.toString().trim())
+            true
+        }
+        val searchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        searchRow.addView(searchBox, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        searchRow.addView(action("OK", pale, primary) { showMemory(filterCategory, searchBox.text.toString().trim()) }, LinearLayout.LayoutParams(-2, -2))
+        body.addView(searchRow); body.addView(gap(10))
+
+        val catLabels = listOf(
+            "" to "Tout", "profil" to "Profil", "preferences" to "Préférences",
+            "projets" to "Projets", "habitudes" to "Habitudes", "outils" to "Outils", "general" to "Général"
+        )
+        val catLabelMap = catLabels.toMap()
+        val chipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        catLabels.forEach { (key, title) ->
+            val active = filterCategory == key
+            val chip = label(title, 12f, if (active) StudioDesign.onClay else primary, true).apply {
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                background = touch(if (active) primary else pale, 12)
+                isClickable = true; isFocusable = true
+                gravity = Gravity.CENTER
+                minimumHeight = dp(48)
+                setOnClickListener { showMemory(key, searchBox.text.toString().trim()) }
+            }
+            chipsRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+        }
+        body.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chipsRow) }); body.addView(gap(14))
+
+        val memories = try { JSONArray(py.callAttr("list_memory", filterCategory, searchQuery).toString()) } catch (_: Exception) { JSONArray() }
         if (memories.length() == 0) {
             body.addView(column().apply {
                 gravity = Gravity.CENTER; setPadding(dp(22), dp(28), dp(22), dp(28))
                 background = shape(white, 18, line)
                 addView(StudioDesign.iconBadge(this@MainActivity, "spark", primary, pale, 48, 22, 14), LinearLayout.LayoutParams(dp(48), dp(48)))
                 addView(gap(12))
-                addView(label("Aucun souvenir enregistré", 15.5f, strong, true))
+                addView(label("Aucun souvenir trouvé", 15.5f, strong, true))
                 addView(gap(4))
-                addView(label("Ajoutez vos préférences de style, de langue ou de format de réponse.", 13f, muted).apply { gravity = Gravity.CENTER })
+                addView(label("Ajoutez vos préférences ou discutez normalement : NEMESIS apprend au fil de vos échanges.", 13f, muted).apply { gravity = Gravity.CENTER })
             })
         } else {
             body.addView(eyebrow("SOUVENIRS ENREGISTRÉS (${memories.length()})"))
@@ -5079,19 +5377,28 @@ class MainActivity : Activity() {
         }
         for (i in 0 until memories.length()) {
             val item = memories.getJSONObject(i); val id = item.getString("id")
+            val catKey = item.optString("category", "general")
+            val catTitle = catLabelMap[catKey] ?: "Général"
             val card = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(13), dp(12), dp(13))
                 background = touch(white, 16, line); isClickable = true; isFocusable = true
                 setOnClickListener {
                     sheet("Modifier le souvenir", "Les souvenirs restent sous votre contrôle.") { content, dialog ->
-                        val input = formField("Souvenir", item.optString("content"), multiline = true); content.addView(input); content.addView(gap(12))
+                        val input = formField("Souvenir", item.optString("content"), multiline = true); content.addView(input); content.addView(gap(8))
+                        val catKeys = listOf("profil","preferences","projets","habitudes","outils","general")
+                        val catSpinner = Spinner(this@MainActivity).apply {
+                            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, catKeys.map { catLabelMap[it] ?: it })
+                            setSelection(catKeys.indexOf(catKey).coerceAtLeast(0))
+                        }
+                        content.addView(catSpinner); content.addView(gap(12))
                         content.addView(action("Enregistrer", primary, StudioDesign.onClay) {
-                            val result = JSONObject(py.callAttr("update_memory", id, input.text.toString()).toString())
-                            if (result.optBoolean("ok")) { dialog.dismiss(); showMemory() } else toast(result.optString("error"))
+                            val chosenCat = catKeys.getOrElse(catSpinner.selectedItemPosition) { "general" }
+                            val result = JSONObject(py.callAttr("update_memory", id, input.text.toString(), chosenCat).toString())
+                            if (result.optBoolean("ok")) { dialog.dismiss(); showMemory(filterCategory, searchQuery) } else toast(result.optString("error"))
                         }); content.addView(gap(8))
                         content.addView(action("Supprimer", dangerTint, danger) {
                             dialog.dismiss(); sheet("Supprimer ce souvenir ?", item.optString("content")) { confirmation, confirm ->
-                                confirmation.addView(action("Supprimer", danger, StudioDesign.onClay) { py.callAttr("delete_memory", id); confirm.dismiss(); showMemory() })
+                                confirmation.addView(action("Supprimer", danger, StudioDesign.onClay) { py.callAttr("delete_memory", id); confirm.dismiss(); showMemory(filterCategory, searchQuery) })
                             }
                         })
                     }
@@ -5101,8 +5408,8 @@ class MainActivity : Activity() {
             card.addView(View(this), LinearLayout.LayoutParams(dp(12), 1))
             card.addView(column().apply {
                 addView(label(item.optString("content"), 14f, strong))
-                addView(gap(2))
-                addView(label("Toucher pour modifier", 11.5f, muted))
+                addView(gap(4))
+                addView(label("$catTitle · Toucher pour modifier", 11.5f, muted))
             }, LinearLayout.LayoutParams(0, -2, 1f))
             card.addView(icon("right", muted), LinearLayout.LayoutParams(dp(14), dp(14)))
             body.addView(card); body.addView(gap(8))
@@ -5110,9 +5417,17 @@ class MainActivity : Activity() {
     }
     private fun addMemorySheet() {
         sheet("Ajouter un souvenir", "Une préférence utile, sans mot de passe ni donnée sensible.") { body, dialog ->
-            val input=formField("Ex. Je préfère les réponses concises.",multiline=true); body.addView(input); body.addView(gap(14))
+            val input=formField("Ex. Je préfère les réponses concises.",multiline=true); body.addView(input); body.addView(gap(8))
+            val catKeys = listOf("profil","preferences","projets","habitudes","outils","general")
+            val catNames = listOf("Profil","Préférences","Projets","Habitudes","Outils","Général")
+            val catSpinner = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, catNames)
+                setSelection(1)
+            }
+            body.addView(catSpinner); body.addView(gap(14))
             body.addView(action("Ajouter",primary,StudioDesign.onClay) {
-                val result=JSONObject(py.callAttr("add_memory",input.text.toString()).toString())
+                val chosenCat = catKeys.getOrElse(catSpinner.selectedItemPosition) { "general" }
+                val result=JSONObject(py.callAttr("add_memory",input.text.toString(), chosenCat, 2).toString())
                 if(result.optBoolean("ok")) { dialog.dismiss(); showMemory() } else toast(result.optString("error"))
             })
         }

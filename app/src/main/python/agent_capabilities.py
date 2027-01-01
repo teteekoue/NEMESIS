@@ -48,6 +48,7 @@ SPECS = {
     'glob':fn('Recherche des chemins correspondant au motif glob dans le workspace.','pattern','path'),
     'grep':fn('Cherche une chaîne littérale avec numéros de ligne dans le workspace.','pattern','path case_insensitive',case_insensitive='boolean'),
     'bash':fn('Exécute une commande dans le Linux sélectionné, depuis le workspace, et renvoie sa sortie et son code de retour.','command','timeout',timeout='integer'),
+    'background_command':fn('Lance et gère des commandes longues ou serveurs en arrière-plan SANS timeout de l’outil bash (builds, installations, serveurs, scripts longs). Actions : start (requiert command ; optionnels name, cwd), status (requiert job_id ; optionnel tail_lines), logs (requiert job_id ; optionnel tail_lines), list, stop (requiert job_id ; optionnel force).','action','command job_id name cwd tail_lines force',action=('start','status','logs','list','stop'),tail_lines='integer',force='boolean'),
     'check_syntax':fn('Vérifie réellement la syntaxe d’un fichier .py ou .json du workspace, sans exécuter le programme.','path'),
     'git':fn('Inspecte un dépôt (lecture seule) dans le workspace.','action','path',action=('status','diff','log','branch')),
     'todo':fn('Suit les étapes de cette discussion. add: content ; update: id et status.','action','content id status',action=('list','add','update','clear'),status=('pending','in_progress','completed','cancelled')),
@@ -104,8 +105,14 @@ SPECS = {
 for op in ('cancel','pause','resume','delete'):
     SPECS['automation_'+op] = fn('Modifie l’automatisation identifiée, uniquement sur demande.','id')
 for prefix, unit in [('memory_','personnelle'),('project_memory_','du projet')]:
-    for name, desc, req, opt in [('add','Ajoute une note durable.','content',''),('search','Recherche des notes.','','query'),('update','Corrige une note.','id content',''),('delete','Supprime la note demandée.','id',''),('get','Lit une ou plusieurs notes.','','id')]:
-        if prefix+name in MEMORY|PROJECT: SPECS[prefix+name] = fn('Mémoire '+unit+' : '+desc,req,opt)
+    for name, desc, req, opt, extra in [
+        ('add','Enregistre proactivement toute information durable et non sensible apprise sur l’utilisateur ou ses préférences/projets/habitudes/outils, même sans demande explicite. Jamais de secret.','content','category importance' if prefix=='memory_' else '',{'category':('profil','preferences','projets','habitudes','outils','general'),'importance':'integer'} if prefix=='memory_' else {}),
+        ('search','Recherche des notes (plein texte FTS5 par pertinence).','','query',{}),
+        ('update','Met à jour ou précise une note existante lorsqu’une information évolue (évite les doublons).','id content','category importance' if prefix=='memory_' else '',{'category':('profil','preferences','projets','habitudes','outils','general'),'importance':'integer'} if prefix=='memory_' else {}),
+        ('delete','Supprime la note demandée.','id','',{}),
+        ('get','Lit une ou plusieurs notes.','','id',{}),
+    ]:
+        if prefix+name in MEMORY|PROJECT: SPECS[prefix+name] = fn('Mémoire '+unit+' : '+desc,req,opt,**extra)
 
 
 def inventory(mode, *, local, ssh, public, memory, project, google, mcp, github=False, sandbox_python=False, sandbox_shell=False, public_automation=False, scheduled_turn=False, allow_subagents=False):
@@ -117,7 +124,7 @@ def inventory(mode, *, local, ssh, public, memory, project, google, mcp, github=
         if allow_subagents and not scheduled_turn:
             names |= {'subagent_run','subagent_parallel'}
         if local or (ssh and not public):
-            names |= FILES | {'bash','read_lines','analyze_csv','create_document','create_spreadsheet','create_pdf'}
+            names |= FILES | {'bash','background_command','read_lines','analyze_csv','create_document','create_spreadsheet','create_pdf'}
             if not public: names |= {'delete_file','download_file','skill_install'}
             if mode=='code':
                 names |= {'check_syntax','code_outline','diff_files','run_sql_tests'}
@@ -131,7 +138,9 @@ def inventory(mode, *, local, ssh, public, memory, project, google, mcp, github=
             if project: names |= PROJECT
             if google and mode in ('work','code'): names |= GOOGLE
             if github and mode in ('work','code'): names |= GITHUB
-    if public and not sandbox_shell:names.discard('bash')
+    if public and not sandbox_shell:
+        names.discard('bash')
+        names.discard('background_command')
     if public and scheduled_turn:
         names &= {'automation_now','list_dir','glob','grep','read_file','read_lines','analyze_csv','create_document','create_spreadsheet','create_pdf','write_file','todo','scratchpad','web_search','web_fetch','code_outline','check_syntax','diff_files'}
     specs = {n:{'type':'function','function':dict(name=n,**SPECS[n])} for n in sorted(names)}
