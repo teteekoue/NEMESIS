@@ -1,10 +1,9 @@
-# Publish the already-built APKs from run 52548309001 as GitHub Release
-# v1.0.2 WITHOUT rebuilding. Owner correction (2026-12-29): the release
-# version is 1.0.2, while the APKs were built and validated as internal
-# versionName 1.0.3 / versionCode 33. Original v1.0.3 filenames are kept
-# and the release notes state this explicitly to avoid any confusion.
+# Publish the already-built APKs from run 53126265020 as GitHub Release
+# v1.0.3. This workflow NEVER builds APKs: it only downloads the three
+# nemesis-32bit-* artifacts from the source run and attaches them to
+# release v1.0.3 (versionName 1.0.3 / versionCode 34, same signing key).
 
-name: Publish 1.0.2 release (attach run artifacts)
+name: Publish 1.0.3 release (attach run artifacts)
 
 on:
   workflow_dispatch:
@@ -16,16 +15,16 @@ permissions:
 
 jobs:
   publish:
-    name: "Attach run 52548309001 APKs to release v1.0.2"
-    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'v1.0.2'
+    name: "Attach run 53126265020 APKs to release v1.0.3"
+    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'v1.0.3'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Download APK artifacts from run 52548309001
+      - name: Download APK artifacts from run 53126265020
         uses: actions/download-artifact@v4
         with:
           pattern: nemesis-32bit-*
-          run-id: 52548309001
+          run-id: 53126265020
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts
 
@@ -41,16 +40,11 @@ jobs:
           count=$(find artifacts -name 'NEMESIS-v1.0.3-32bit-*.apk' | wc -l)
           [ "$count" -eq 3 ] || { echo "expected exactly 3 APKs, found $count"; exit 1; }
           {
-            echo "## NEMESIS v1.0.2"
+            echo "## NEMESIS v1.0.3"
             echo ""
-            echo "> **Précision version (pour ne pas se tromper)** : cette release est étiquetée"
-            echo "> **v1.0.2** sur décision du propriétaire. Les APK attachés sont ceux du run"
-            echo "> [52548309001](https://github.com/teteekoue/NEMESIS/actions/runs/52548309001),"
-            echo "> compilés **sans reconstruction** avec versionName interne **1.0.3** /"
-            echo "> versionCode 33. Les noms de fichiers conservent donc \`v1.0.3\` :"
-            echo "> c'est la même version de code, seule l'étiquette de release est 1.0.2."
-            echo ""
-            echo "APK officiels un par ABI, mêmes clé et signature que les versions précédentes :"
+            echo "APK officiels un par ABI, construits par le run"
+            echo "[53126265020](https://github.com/teteekoue/NEMESIS/actions/runs/53126265020)"
+            echo "(versionName 1.0.3 / versionCode 34, mêmes clé et signature) :"
             echo ""
             echo "- \`NEMESIS-v1.0.3-32bit-armeabi-v7a.apk\` — ARM 32 bits"
             echo "- \`NEMESIS-v1.0.3-32bit-x86.apk\` — Intel/X86 32 bits"
@@ -64,11 +58,11 @@ jobs:
           } > release-notes.md
           cat release-notes.md
 
-      - name: Create release v1.0.2 with the APKs attached
+      - name: Create release v1.0.3 with the APKs attached
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.2
-          name: NEMESIS v1.0.2
+          tag_name: v1.0.3
+          name: NEMESIS v1.0.3
           body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
