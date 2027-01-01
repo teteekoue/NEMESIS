@@ -36,7 +36,9 @@ release sans reconstruire. Releases publiées : `v1.0.0` (run
 `v1.0.2` (run `52548309001`, le 2026-12-29) — étiquette de release
 1.0.2 sur décision du propriétaire, APK internes 1.0.3/code 33
 conservés tels que compilés (aucun rebuild), précision écrite dans
-les notes de la release.
+les notes de la release. `v1.0.3` (run `53126265020`, le
+2026-12-29) — APK internes 1.0.3/code 34 (le code 34 remplace le
+code 33 publié sous l'étiquette v1.0.2), mêmes clé et signature.
 
 Un `push` sur `main` relance les builds (artefacts du run), sans émulateur.
 Un `push` sur une branche de session `arena/*` lance en plus l'émulateur :
