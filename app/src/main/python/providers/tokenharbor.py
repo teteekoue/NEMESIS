@@ -242,17 +242,27 @@ def make_payload(rows, pending, opts, root, system=SYSTEM, tools=()):
     payload={'model':mid,'messages':messages,'stream':True}
     if tools and opts.get('tools_enabled', True): payload['tools']=list(tools)
     out = positive(opts.get('output'))
+    ctx_hint = positive(model.get('context')) or positive(opts.get('context'))
+    effort = opts.get('effort') or ''
     if not out:
-        ctx_hint = positive(model.get('context')) or positive(opts.get('context'))
-        out = 12288 if (not ctx_hint or ctx_hint >= 64000) else 6144
+        out = 16384 if (not ctx_hint or ctx_hint >= 64000) else 8192
     payload['max_tokens'] = out
+    # Ensure reasoning models with explicit effort aren't starved of output tokens
+    effort_floor = {'medium': 16384, 'high': 24576, 'xhigh': 32768}.get(effort, 0)
+    if effort_floor and out < effort_floor:
+        if ctx_hint:
+            est_in = _estimate_tokens_and_bytes(payload)[1]
+            headroom = max(0, ctx_hint - est_in - 512)
+            out = max(out, min(effort_floor, int(ctx_hint * 0.45), headroom))
+        else:
+            out = effort_floor
+        payload['max_tokens'] = out
     temp=opts.get('temperature')
     if isinstance(temp,(int,float)) and not isinstance(temp,bool) and 0.0<=float(temp)<=2.0:
         payload['temperature']=round(float(temp),3)
     top_p=opts.get('top_p')
     if isinstance(top_p,(int,float)) and not isinstance(top_p,bool) and 0.05<=float(top_p)<=1.0:
         payload['top_p']=round(float(top_p),3)
-    effort=opts.get('effort') or ''
     if effort:
         known=model.get('efforts'); possible=known if isinstance(known,list) else ['minimal','low','medium','high','xhigh']
         if (effort=='none' and model.get('can_disable') is not True) or (effort!='none' and effort not in possible):
@@ -645,9 +655,26 @@ class ToolCallResult(dict):
     used_model = ''
 
 
+_REASONING_EXHAUSTED_RE = re.compile(
+    r'(?i)(entire\s+max_tokens\s+budget\s+on\s+reasoning|reasoning\s+tokens\s+count\s+toward\s+max_tokens|'
+    r'exhausted\b.*\bmax_tokens\b.*\breasoning)'
+)
+
+
+def is_reasoning_exhausted(text, limited=False):
+    """Detect gateways reporting that reasoning consumed the entire max_tokens budget with no answer."""
+    if not text:
+        return False
+    s = str(text)
+    if len(s) > 1200:
+        return False
+    return bool((limited or 'max_tokens' in s) and _REASONING_EXHAUSTED_RE.search(s))
+
+
 class TextResult(str):
     def __new__(cls, text, finish, output_tokens=0, gen_ms=0, tokens_per_sec=0.0, tps_estimated=True, prompt_tokens=0, used_model=''):
         obj = super().__new__(cls, text)
+        obj.finish = finish
         obj.confirmed_stop = (finish == 'stop')
         obj.limited = (finish == 'length')
         obj.output_tokens = int(output_tokens or 0)

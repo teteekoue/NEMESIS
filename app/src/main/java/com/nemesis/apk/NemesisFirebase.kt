@@ -232,7 +232,7 @@ internal data class CloudProviderConfig(
     val model: String = "",
     val apiKey: String? = null,
     val temperature: Double = 0.2,
-    val maxTokens: Long = 4096L,
+    val maxTokens: Long = 16384L,
     val contextLength: Long = 128000L,
     val topP: Double = 0.9,
     val toolsEnabled: Boolean = true,
