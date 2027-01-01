@@ -1,9 +1,9 @@
-# Publish the already-built APKs from run 53126265020 as GitHub Release
-# v1.0.3. This workflow NEVER builds APKs: it only downloads the three
+# Publish the already-built APKs from run 53144694551 as GitHub Release
+# v1.0.4. This workflow NEVER builds APKs: it only downloads the three
 # nemesis-32bit-* artifacts from the source run and attaches them to
-# release v1.0.3 (versionName 1.0.3 / versionCode 34, same signing key).
+# release v1.0.4 (versionName 1.0.4 / versionCode 35, same signing key).
 
-name: Publish 1.0.3 release (attach run artifacts)
+name: Publish 1.0.4 release (attach run artifacts)
 
 on:
   workflow_dispatch:
@@ -15,16 +15,16 @@ permissions:
 
 jobs:
   publish:
-    name: "Attach run 53126265020 APKs to release v1.0.3"
-    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'v1.0.3'
+    name: "Attach run 53144694551 APKs to release v1.0.4"
+    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'v1.0.4'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Download APK artifacts from run 53126265020
+      - name: Download APK artifacts from run 53144694551
         uses: actions/download-artifact@v4
         with:
           pattern: nemesis-32bit-*
-          run-id: 53126265020
+          run-id: 53144694551
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts
 
@@ -33,37 +33,37 @@ jobs:
           set -euo pipefail
           find artifacts -type f | sort
           echo "## APK files"
-          for f in artifacts/*/NEMESIS-v1.0.3-32bit-*.apk; do
+          for f in artifacts/*/NEMESIS-v1.0.4-32bit-*.apk; do
             [ -f "$f" ] || { echo "MISSING: $f"; exit 1; }
             echo "- $f ($(stat -c%s "$f") bytes)"
           done
-          count=$(find artifacts -name 'NEMESIS-v1.0.3-32bit-*.apk' | wc -l)
+          count=$(find artifacts -name 'NEMESIS-v1.0.4-32bit-*.apk' | wc -l)
           [ "$count" -eq 3 ] || { echo "expected exactly 3 APKs, found $count"; exit 1; }
           {
-            echo "## NEMESIS v1.0.3"
+            echo "## NEMESIS v1.0.4"
             echo ""
             echo "APK officiels un par ABI, construits par le run"
-            echo "[53126265020](https://github.com/teteekoue/NEMESIS/actions/runs/53126265020)"
-            echo "(versionName 1.0.3 / versionCode 34, mêmes clé et signature) :"
+            echo "[53144694551](https://github.com/teteekoue/NEMESIS/actions/runs/53144694551)"
+            echo "(versionName 1.0.4 / versionCode 35, mêmes clé et signature) :"
             echo ""
-            echo "- \`NEMESIS-v1.0.3-32bit-armeabi-v7a.apk\` — ARM 32 bits"
-            echo "- \`NEMESIS-v1.0.3-32bit-x86.apk\` — Intel/X86 32 bits"
-            echo "- \`NEMESIS-v1.0.3-32bit-arm64-v8a.apk\` — ARM 64 bits"
+            echo "- \`NEMESIS-v1.0.4-32bit-armeabi-v7a.apk\` — ARM 32 bits"
+            echo "- \`NEMESIS-v1.0.4-32bit-x86.apk\` — Intel/X86 32 bits"
+            echo "- \`NEMESIS-v1.0.4-32bit-arm64-v8a.apk\` — ARM 64 bits"
             echo ""
             echo "Sommes SHA-256 des fichiers attachés :"
             echo ""
             echo '```'
-            for f in artifacts/*/NEMESIS-v1.0.3-32bit-*.apk; do sha256sum "$f"; done
+            for f in artifacts/*/NEMESIS-v1.0.4-32bit-*.apk; do sha256sum "$f"; done
             echo '```'
           } > release-notes.md
           cat release-notes.md
 
-      - name: Create release v1.0.3 with the APKs attached
+      - name: Create release v1.0.4 with the APKs attached
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.3
-          name: NEMESIS v1.0.3
+          tag_name: v1.0.4
+          name: NEMESIS v1.0.4
           body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
-            artifacts/*/NEMESIS-v1.0.3-32bit-*.apk
+            artifacts/*/NEMESIS-v1.0.4-32bit-*.apk
