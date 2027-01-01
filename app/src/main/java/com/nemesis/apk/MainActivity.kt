@@ -2080,50 +2080,6 @@ class MainActivity : Activity() {
             chip.addView(label(elapsed, 11.5f, muted).apply { contentDescription = "Durée : $elapsed" })
             footer.addView(chip)
         }
-        if (tokensPerSec != null && tokensPerSec > 0.0) {
-            val formattedTps = String.format(java.util.Locale.FRENCH, if (tokensPerSec >= 100.0) "%.0f" else "%.1f", tokensPerSec)
-            val prefix = if (tpsEstimated) "~" else ""
-            val speedText = "$prefix$formattedTps tok/s"
-            val speedBtn = FrameLayout(this).apply {
-                isClickable = true
-                isFocusable = true
-                minimumHeight = dp(48)
-                contentDescription = "Vitesse de génération : $speedText. Toucher pour les détails."
-                val pill = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(8), dp(4), dp(8), dp(4))
-                    background = touch(pale, 10)
-                    addView(icon("zap", primary), LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginEnd = dp(3) })
-                    addView(label(speedText, 11f, primary, true).apply { maxLines = 1 })
-                }
-                addView(pill, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL).apply { marginStart = dp(4) })
-                setOnClickListener {
-                    val details = StringBuilder()
-                    details.append("Vitesse : ").append(speedText)
-                    if (tpsEstimated) details.append(" (estimée)")
-                    if (outputTokens != null && outputTokens > 0) {
-                        details.append("\nTokens générés : ").append(outputTokens)
-                        details.append(if (tpsEstimated) " (estimés)" else " (mesurés)")
-                    }
-                    if (genMs != null && genMs > 0L) {
-                        val genSec = String.format(java.util.Locale.FRENCH, "%.2f", genMs / 1000.0)
-                        details.append("\nTemps de génération : ").append(genSec).append(" s")
-                    }
-                    if (durationMs != null && durationMs > 0L) {
-                        val totSec = (durationMs + 500) / 1000
-                        val elapsedTot = if (totSec < 60) "${totSec} s" else "${totSec / 60} min ${totSec % 60} s"
-                        details.append("\nDurée totale du tour : ").append(elapsedTot)
-                    }
-                    android.app.AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Vitesse de génération")
-                        .setMessage(details.toString())
-                        .setPositiveButton("Fermer", null)
-                        .show()
-                }
-            }
-            footer.addView(speedBtn, LinearLayout.LayoutParams(-2, dp(48)))
-        }
         return HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -2204,11 +2160,15 @@ class MainActivity : Activity() {
         val sessionTitle = session.optString("title").ifBlank { "Nouvelle discussion" }
         val engineCaption = InferenceStore.activeModelLabel(this)
         root.addView(topBar(sessionTitle, modeName(currentMode) + " · " + engineCaption)); root.addView(separator())
-        val telemetryBar = LinearLayout(this).apply {
+        val telemetryBar = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            visibility = View.GONE
+        }
+        val telemetryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(2), dp(14), dp(2))
-            visibility = View.GONE
         }
         val contextChip = label("", 11f, muted, true).apply {
             setPadding(dp(10), dp(6), dp(10), dp(6))
@@ -2217,6 +2177,22 @@ class MainActivity : Activity() {
             isClickable = true; isFocusable = true
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(48)
+            maxLines = 1
+        }
+        val speedLabel = label("", 11f, primary, true).apply { maxLines = 1 }
+        val speedChip = FrameLayout(this).apply {
+            visibility = View.GONE
+            isClickable = true; isFocusable = true
+            minimumHeight = dp(48)
+            val pill = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = touch(pale, 10)
+                addView(icon("zap", primary), LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginEnd = dp(4) })
+                addView(speedLabel)
+            }
+            addView(pill, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL))
         }
         val bgChip = label("", 11f, primary, true).apply {
             setPadding(dp(10), dp(6), dp(10), dp(6))
@@ -2225,10 +2201,12 @@ class MainActivity : Activity() {
             isClickable = true; isFocusable = true
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(48)
+            maxLines = 1
         }
-        telemetryBar.addView(contextChip)
-        telemetryBar.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
-        telemetryBar.addView(bgChip)
+        telemetryRow.addView(contextChip)
+        telemetryRow.addView(speedChip, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        telemetryRow.addView(bgChip, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        telemetryBar.addView(telemetryRow, FrameLayout.LayoutParams(-2, -2))
         root.addView(telemetryBar, LinearLayout.LayoutParams(if (isWideLayout()) wideContentWidthPx() else -1, -2).apply { gravity = Gravity.CENTER_HORIZONTAL })
         val scroll = TranscriptScroll(this); scroll.id = R.id.chat_timeline
         val body = column().apply { setPadding(dp(18), dp(14), dp(18), dp(18)) }; scroll.addView(body)
@@ -2444,7 +2422,7 @@ class MainActivity : Activity() {
             fun current()=screen=="chat" && currentSession==id && activeTranscript===scroll && scroll.isAttachedToWindow && !isFinishing && !isDestroyed
             // A bounded live tail is not a stable document: once its prefix rolls off, a fixed pixel Y
             // would point at different words. Keep the excerpt being read until the reader leaves it.
-            var waitingReader=false;lateinit var update:Runnable
+            var waitingReader=false;var inFlight=false;var pushDirty=false;var lastRefreshMs=0L;lateinit var update:Runnable
             fun readingLive()=!scroll.following && workPanel.isShown && live.isShown && scroll.scrollY+scroll.height>workPanel.top+live.top
             fun keepExcerpt(task:Runnable):Boolean{
                 if(!readingLive())return false
@@ -2456,6 +2434,8 @@ class MainActivity : Activity() {
             update=object:Runnable{
                 override fun run(){
                     if(!current() || keepExcerpt(this))return
+                    if(inFlight){pushDirty=true;return}
+                    inFlight=true;pushDirty=false;lastRefreshMs=android.os.SystemClock.uptimeMillis()
                     val after=tailId;val pend=JSONArray(pendingTools.takeLast(64)).toString();val old=revision;val finished=busySession!=id;val force=catchUp || finished;catchUp=false
                     try{streamReader.execute{
                         val snapshot=try{
@@ -2467,6 +2447,7 @@ class MainActivity : Activity() {
                             listOf(delta,text,ctxJson,bgJson)
                         }catch(_:Exception){null}
                         handler.post apply@{
+                            inFlight=false
                             if(!current() || keepExcerpt(this))return@apply
                             if(snapshot==null){if(!finished || working)handler.postDelayed(this,700);return@apply}
                             val delta=snapshot[0];val progress=snapshot[1]!!;val ctxJson=snapshot[2]!!;val bgJson=snapshot[3]!!
@@ -2489,13 +2470,35 @@ class MainActivity : Activity() {
                                     android.app.AlertDialog.Builder(this@MainActivity).setTitle("Contexte de la session").setMessage(details).setPositiveButton("Fermer",null).show()
                                 }
                             } else { contextChip.visibility=View.GONE }
+                            val tpsVal=if(ctxJson.isNull("tokens_per_sec")) 0.0 else ctxJson.optDouble("tokens_per_sec",0.0)
+                            if(!tpsVal.isNaN() && tpsVal>0.0){
+                                val tpsEst=ctxJson.optInt("tps_estimated",0)!=0
+                                val formattedTps=String.format(java.util.Locale.FRENCH,if(tpsVal>=100.0)"%.0f" else "%.1f",tpsVal)
+                                val speedText=(if(tpsEst)"~" else "")+"$formattedTps tok/s"
+                                speedLabel.text=speedText
+                                speedChip.contentDescription="Vitesse de génération : $speedText. Toucher pour les détails."
+                                speedChip.visibility=View.VISIBLE
+                                speedChip.setOnClickListener {
+                                    val outTok=ctxJson.optInt("output_tokens",0)
+                                    val promptTok=ctxJson.optInt("prompt_tokens",0)
+                                    val genMsVal=ctxJson.optLong("gen_ms",0L)
+                                    val mdl=ctxJson.optString("model")
+                                    val details=StringBuilder("Vitesse : $speedText")
+                                    if(tpsEst) details.append(" (estimée)")
+                                    if(outTok>0) details.append("\nTokens générés : $outTok").append(if(tpsEst)" (estimés)" else " (mesurés)")
+                                    if(promptTok>0) details.append("\nTokens d’entrée : $promptTok")
+                                    if(genMsVal>0L) details.append("\nTemps de génération : ").append(String.format(java.util.Locale.FRENCH,"%.2f",genMsVal/1000.0)).append(" s")
+                                    if(mdl.isNotBlank()) details.append("\nModèle : $mdl")
+                                    android.app.AlertDialog.Builder(this@MainActivity).setTitle("Vitesse de génération").setMessage(details.toString()).setPositiveButton("Fermer",null).show()
+                                }
+                            } else { speedChip.visibility=View.GONE }
                             val bgCount=bgJson.optInt("count",0)
                             if(bgCount>0){
                                 bgChip.text="$bgCount tâche${if(bgCount>1) "s" else ""} en arrière-plan"
                                 bgChip.visibility=View.VISIBLE
                                 bgChip.setOnClickListener { showActiveBackgroundJobsSheet(id, bgJson.optJSONArray("jobs") ?: JSONArray()) }
                             } else { bgChip.visibility=View.GONE }
-                            telemetryBar.visibility=if(contextChip.visibility==View.VISIBLE || bgChip.visibility==View.VISIBLE) View.VISIBLE else View.GONE
+                            telemetryBar.visibility=if(contextChip.visibility==View.VISIBLE || speedChip.visibility==View.VISIBLE || bgChip.visibility==View.VISIBLE) View.VISIBLE else View.GONE
                             scroll.beforeChange()
                             if(delta!=null && delta.optBoolean("ok")){
                                 val newRows=delta.optJSONArray("messages")?:JSONArray();bindRows(delta);revision=delta.optLong("messages_revision");catchUp=delta.optBoolean("more")
@@ -2523,15 +2526,21 @@ class MainActivity : Activity() {
                                 // Plain live text avoids reparsing incomplete Markdown and laying out tables on every token.
                                 last=partial;live.text=partial;live.visibility=if(partial.isBlank())View.GONE else View.VISIBLE
                             }
-                            handler.postDelayed(this,if(catchUp)0L else if(last.length>9000)600L else 380L)
+                            val delayMs=if(catchUp)0L else if(pushDirty)120L else if(last.length>9000)600L else 380L
+                            handler.postDelayed(this,delayMs)
                         }
-                    }}catch(_:java.util.concurrent.RejectedExecutionException){}
+                    }}catch(_:java.util.concurrent.RejectedExecutionException){inFlight=false}
                 }
             }
             LiveProgressBridge.register(id) {
                 if (current()) {
-                    handler.removeCallbacks(update)
-                    handler.post(update)
+                    if (inFlight) {
+                        pushDirty = true
+                    } else {
+                        val wait = (140L - (android.os.SystemClock.uptimeMillis() - lastRefreshMs)).coerceAtLeast(0L)
+                        handler.removeCallbacks(update)
+                        if (wait == 0L) handler.post(update) else handler.postDelayed(update, wait)
+                    }
                 }
             }
             scroll.post(update)

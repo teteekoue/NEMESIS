@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+import agent_capabilities
 import mobile_agent as store
 from providers import tokenharbor as th
 from turn_outcome import Outcome
@@ -16,8 +17,8 @@ from turn_outcome import Outcome
 
 MAX_TOOLS_PER_TURN = 8
 MAX_PROTOCOL_RETRIES = 3
-RESULT_LIMIT = 110_000
-SMALL_RESULT_LIMIT = 28_000
+RESULT_LIMIT = 32_000
+SMALL_RESULT_LIMIT = 14_000
 READ_ONLY_TOOLS = frozenset({
     'read_file', 'read_lines', 'list_dir', 'glob', 'grep',
     'web_search', 'web_fetch', 'http_json', 'analyze_csv',
@@ -229,6 +230,7 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tr
             sub_batch.append((cid, n, fn['arguments']))
         feedback = []
         sub_parallel = len(sub_batch) > 1 and all(n in READ_ONLY_TOOLS for _, n, _ in sub_batch)
+        sub_obs_limit = _result_limit_for(opts)
         if sub_parallel:
             if tracker:
                 tracker.update(agent_id, status='running', step=step_num, last_tool=sub_batch[-1][1])
@@ -238,7 +240,7 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tr
                     _args = th.arguments(_raw_args)
                     if _n not in sub_tools:
                         return (_cid, {'success': False, 'error': 'Outil non autorisé pour ce sous-agent.'})
-                    return (_cid, _observation(store._dispatch_agent_tool(mode, sid, _n, _args, sub_tools, recheck=False), key))
+                    return (_cid, _observation(store._dispatch_agent_tool(mode, sid, _n, _args, sub_tools, recheck=False), key, sub_obs_limit))
                 except Exception as exc:
                     return (_cid, {'success': False, 'error': str(exc)[:220]})
             with ThreadPoolExecutor(max_workers=min(6, len(sub_batch))) as pool:
@@ -253,7 +255,7 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tr
                     if n not in sub_tools:
                         res = {'success': False, 'error': 'Outil non autorisé pour ce sous-agent.'}
                     else:
-                        res = _observation(store._dispatch_agent_tool(mode, sid, n, args, sub_tools, recheck=False), key)
+                        res = _observation(store._dispatch_agent_tool(mode, sid, n, args, sub_tools, recheck=False), key, sub_obs_limit)
                 except Exception as exc:
                     res = {'success': False, 'error': str(exc)[:220]}
                 feedback.append({'role': 'tool', 'tool_call_id': cid, 'content': json.dumps(res, ensure_ascii=False, separators=(',', ':'))})
@@ -268,7 +270,8 @@ def _run_subagent(mode, sid, offered, opts, key, base_url, spec, max_steps=5, tr
 def _turn(sid,text,files,opts,key,start,progress,on_save):
     base_url = opts.get('base_url') or None
     fallback_model = opts.get('fallback_model') or None
-    prompt_cache = bool(opts.get('prompt_cache', False))
+    model_id_lower = str((opts.get('model') or {}).get('id') or '').lower()
+    prompt_cache = bool(opts.get('prompt_cache', False)) or ('claude' in model_id_lower) or ('anthropic/' in model_id_lower)
     allow_sub = bool(opts.get('allow_subagents', True) and opts.get('tools_enabled', True))
     obs_limit = _result_limit_for(opts)
     th.key_header(key, allow_local=bool(base_url and (base_url.startswith('http://127.0.0.1') or base_url.startswith('http://localhost'))))
@@ -286,7 +289,21 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
         # Auto-activate connected @google / @github mentions BEFORE building offered tools & system prompt.
         store._auto_activate_mentioned_connectors(sid, mode, text)
         with store._db() as db:
-            offered=store._agent_inventory(mode,sid,allow_subagents=allow_sub); initial_volume=store.volume_identity()
+            offered_all=store._agent_inventory(mode,sid,allow_subagents=allow_sub); initial_volume=store.volume_identity()
+            recent_tools=set()
+            for tr in db.execute("SELECT text FROM messages WHERE session_id=? AND role='tool' ORDER BY id DESC LIMIT 40",(sid,)):
+                try:
+                    tname=json.loads(tr['text']).get('name')
+                    if tname:recent_tools.add(tname)
+                except Exception:
+                    pass
+            lower_text=text.lower()
+            offered=agent_capabilities.scope_tools(
+                offered_all, text, mode,
+                recent_tools=recent_tools,
+                has_explicit_google='@google' in lower_text,
+                has_explicit_github='@github' in lower_text,
+            )
             system=store._system_prompt(mode,sid,native=True,offered=offered,current_user_text=text)
             rows=({'role':r['role'],'text':_redact(r['text'],key),'attachments':json.loads(r['attachments_json'] or '[]')}
                   for r in db.execute("SELECT role,text,attachments_json FROM messages WHERE session_id=? AND role IN ('user','assistant') ORDER BY id",(sid,)))
@@ -306,30 +323,43 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
         total_prompt_tokens = 0
         total_gen_ms = 0
         any_estimated = False
+        def _publish_ctx(base_ctx, *, cur_tokens=0, cur_gen_ms=0, cur_est=False, used_model=''):
+            agg_out = total_out_tokens + cur_tokens
+            agg_ms = total_gen_ms + cur_gen_ms
+            agg_tps = round(agg_out / (agg_ms / 1000.0), 1) if agg_out > 0 and agg_ms > 0 else 0.0
+            agg_est = bool(any_estimated or cur_est)
+            lim = base_ctx['limit']
+            tok = base_ctx['tokens'] + cur_tokens
+            try:
+                store._set_session_context(sid, {
+                    'tokens': tok,
+                    'limit': lim,
+                    'output': base_ctx['output'],
+                    'ratio': round(min(1.0, tok / float(lim)), 3) if lim else base_ctx['ratio'],
+                    'prompt_tokens': total_prompt_tokens,
+                    'output_tokens': agg_out,
+                    'gen_ms': agg_ms,
+                    'tokens_per_sec': agg_tps if agg_tps > 0 else None,
+                    'tps_estimated': 1 if agg_est else 0,
+                    'compacted': compacted_count,
+                    'model': str(used_model or (opts.get('model') or {}).get('id') or ''),
+                })
+            except Exception:
+                pass
         while True:
             _check_stop()
             ctx_info = th.estimate_context(payload, opts)
-            if ctx_info['limit'] and ctx_info['ratio'] >= 0.85:
-                compacted_payload, did_compact = th.compact_messages(payload, opts, target_ratio=0.76)
+            if ctx_info['limit'] and ctx_info['ratio'] >= 0.60:
+                compacted_payload, did_compact = th.compact_messages(payload, opts, target_ratio=0.50)
                 if did_compact:
                     payload = compacted_payload
                     compacted_count += 1
                     ctx_info = th.estimate_context(payload, opts)
+            _publish_ctx(ctx_info)
+            def _on_live_metrics(ot, gm, _tps, est, _ctx=ctx_info):
+                _publish_ctx(_ctx, cur_tokens=ot, cur_gen_ms=gm, cur_est=est)
             try:
-                store._set_session_context(sid, {
-                    'tokens': ctx_info['tokens'],
-                    'limit': ctx_info['limit'],
-                    'output': ctx_info['output'],
-                    'ratio': ctx_info['ratio'],
-                    'prompt_tokens': total_prompt_tokens,
-                    'output_tokens': total_out_tokens,
-                    'compacted': compacted_count,
-                    'model': str((opts.get('model') or {}).get('id') or ''),
-                })
-            except Exception:
-                pass
-            try:
-                step=th.complete(key,payload,progress,store._CANCEL,base_url=base_url,fallback_model=fallback_model,prompt_cache=prompt_cache)
+                step=th.complete(key,payload,progress,store._CANCEL,base_url=base_url,fallback_model=fallback_model,prompt_cache=prompt_cache,on_metrics=_on_live_metrics)
             except th.ToolProtocolError as err:
                 _check_stop(); progress('')
                 protocol_retries += 1
@@ -369,6 +399,7 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
                 total_gen_ms += step_gen_ms
                 if getattr(step, 'tps_estimated', True):
                     any_estimated = True
+            _publish_ctx(ctx_info, cur_tokens=0, used_model=getattr(step, 'used_model', ''))
             _check_stop();progress('')
             if isinstance(step,str):
                 answer=_redact(step,key)
@@ -396,6 +427,9 @@ def _turn(sid,text,files,opts,key,start,progress,on_save):
                         'ratio': round(min(1.0, (final_ctx['tokens'] + total_out_tokens) / float(final_ctx['limit'])), 3) if final_ctx['limit'] else 0.0,
                         'prompt_tokens': total_prompt_tokens,
                         'output_tokens': total_out_tokens,
+                        'gen_ms': total_gen_ms,
+                        'tokens_per_sec': tps,
+                        'tps_estimated': 1 if any_estimated else 0,
                         'compacted': compacted_count,
                         'model': str(getattr(step, 'used_model', '') or (opts.get('model') or {}).get('id') or ''),
                     })

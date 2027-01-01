@@ -241,8 +241,11 @@ def make_payload(rows, pending, opts, root, system=SYSTEM, tools=()):
     message(pending, True)
     payload={'model':mid,'messages':messages,'stream':True}
     if tools and opts.get('tools_enabled', True): payload['tools']=list(tools)
-    out=positive(opts.get('output'))
-    if out: payload['max_tokens']=out
+    out = positive(opts.get('output'))
+    if not out:
+        ctx_hint = positive(model.get('context')) or positive(opts.get('context'))
+        out = 12288 if (not ctx_hint or ctx_hint >= 64000) else 6144
+    payload['max_tokens'] = out
     temp=opts.get('temperature')
     if isinstance(temp,(int,float)) and not isinstance(temp,bool) and 0.0<=float(temp)<=2.0:
         payload['temperature']=round(float(temp),3)
@@ -339,9 +342,9 @@ def compact_messages(payload, opts, target_ratio=0.82):
     messages = [dict(m) for m in payload['messages']]
     changed = False
 
-    # Pass 1: compact bulky older tool observations (keep the 6 most recent tool messages intact).
+    # Pass 1: compact bulky older tool observations (keep the 4 most recent tool messages intact).
     tool_indices = [i for i, m in enumerate(messages) if m.get('role') == 'tool']
-    older_tools = tool_indices[:-6] if len(tool_indices) > 6 else []
+    older_tools = tool_indices[:-4] if len(tool_indices) > 4 else []
     for i in older_tools:
         content = messages[i].get('content')
         if isinstance(content, str) and len(content) > 1400:
@@ -410,21 +413,50 @@ def compact_messages(payload, opts, target_ratio=0.82):
 
 
 def _maybe_prompt_cache(payload, enable=False):
-    """Apply explicit Anthropic-style cache_control only when requested/supported to stay safe on strict proxies."""
+    """Apply multi-breakpoint Anthropic cache_control (tools + system + rolling history) safely."""
     model_id = str(payload.get('model') or '').lower()
     if not (enable or 'claude' in model_id or 'anthropic/' in model_id):
         return payload
-    msgs = payload.get('messages') or []
-    if not msgs or msgs[0].get('role') != 'system' or not isinstance(msgs[0].get('content'), str):
-        return payload
-    if len(msgs[0]['content']) < 1024:
-        return payload
     cached = dict(payload)
+
+    # Breakpoint 1: cache the entire tools array (saves thousands of tokens every step!)
+    tools = cached.get('tools')
+    if isinstance(tools, list) and tools:
+        new_tools = list(tools)
+        last_tool = dict(new_tools[-1])
+        last_tool['cache_control'] = {'type': 'ephemeral'}
+        new_tools[-1] = last_tool
+        cached['tools'] = new_tools
+
+    msgs = cached.get('messages') or []
+    if not msgs:
+        return cached
     new_msgs = list(msgs)
-    new_msgs[0] = {
-        'role': 'system',
-        'content': [{'type': 'text', 'text': msgs[0]['content'], 'cache_control': {'type': 'ephemeral'}}],
-    }
+
+    # Breakpoint 2: cache the system prompt prefix
+    if new_msgs[0].get('role') == 'system' and isinstance(new_msgs[0].get('content'), str) and len(new_msgs[0]['content']) >= 512:
+        new_msgs[0] = {
+            'role': 'system',
+            'content': [{'type': 'text', 'text': new_msgs[0]['content'], 'cache_control': {'type': 'ephemeral'}}],
+        }
+
+    # Breakpoint 3: rolling cache on the second-to-last message during multi-step tool loops
+    if len(new_msgs) >= 4:
+        idx = len(new_msgs) - 2
+        m = new_msgs[idx]
+        if m.get('role') in ('user', 'tool', 'assistant'):
+            content = m.get('content')
+            if isinstance(content, str) and content:
+                copied = dict(m)
+                copied['content'] = [{'type': 'text', 'text': content, 'cache_control': {'type': 'ephemeral'}}]
+                new_msgs[idx] = copied
+            elif isinstance(content, list) and content and isinstance(content[-1], dict):
+                copied_list = [dict(p) if i == len(content) - 1 else p for i, p in enumerate(content)]
+                copied_list[-1]['cache_control'] = {'type': 'ephemeral'}
+                copied = dict(m)
+                copied['content'] = copied_list
+                new_msgs[idx] = copied
+
     cached['messages'] = new_msgs
     return cached
 
@@ -656,7 +688,7 @@ def _sleep_cancelable(seconds, stop):
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
-def complete(key, payload, progress, stop, base_url=None, fallback_model=None, prompt_cache=False):
+def complete(key, payload, progress, stop, base_url=None, fallback_model=None, prompt_cache=False, on_metrics=None):
     """Stream completion with keep-alive pooling, pre-stream exponential backoff on 429/5xx, and optional fallback model."""
     endpoint = resolve_base(base_url)
     is_custom = endpoint != BASE
@@ -676,6 +708,9 @@ def complete(key, payload, progress, stop, base_url=None, fallback_model=None, p
         if not is_custom:
             _check_demo_model(current_model)
         req_payload = dict(payload, model=current_model)
+        use_stream_options = bool(req_payload.get('stream')) and 'stream_options' not in req_payload
+        if use_stream_options:
+            req_payload['stream_options'] = {'include_usage': True}
         if prompt_cache:
             req_payload = _maybe_prompt_cache(req_payload, enable=True)
         else:
@@ -684,13 +719,18 @@ def complete(key, payload, progress, stop, base_url=None, fallback_model=None, p
         for attempt in range(max_attempts):
             if stop.is_set():
                 raise HarborError('Envoi arrêté.')
-            pieces = []; calls = _Calls(); size = 0; next_update = 0.0; done = False; finish = None
+            pieces = []; calls = _Calls(); size = 0; next_update = 0.0; next_metric = 0.0; done = False; finish = None
             emitted_idx = 0; partial_text = ''; usage_completion = 0; usage_prompt = 0; tool_stream_bytes = 0
             saw_stream_data = False
             t_req_start = time.monotonic(); t_first = None; t_last = None
             try:
                 s = _http_session()
                 with s.post(endpoint + '/chat/completions', json=req_payload, headers=headers, stream=True, timeout=(10, 90), allow_redirects=False) as r:
+                    if r.status_code == 400 and use_stream_options and 'stream_options' in (r.text or '').lower():
+                        use_stream_options = False
+                        req_payload = dict(req_payload)
+                        req_payload.pop('stream_options', None)
+                        continue
                     if r.status_code in _RETRYABLE_STATUSES:
                         retry_after = 0.0
                         try:
@@ -747,6 +787,14 @@ def complete(key, payload, progress, stop, base_url=None, fallback_model=None, p
                             prev_size = calls.size
                             calls.extend(tcs)
                             tool_stream_bytes += max(0, calls.size - prev_size)
+                            if on_metrics and t_last - t_first >= 0.15 and now >= next_metric:
+                                next_metric = now + 0.35
+                                try:
+                                    _ot, _gm, _tps, _est = _compute_metrics(usage_completion, size + tool_stream_bytes, t_req_start, t_first, t_last)
+                                    if _tps > 0:
+                                        on_metrics(_ot, _gm, _tps, _est)
+                                except Exception:
+                                    pass
                         if isinstance(piece, str) and piece:
                             now = time.monotonic()
                             if t_first is None:
@@ -761,6 +809,14 @@ def complete(key, payload, progress, stop, base_url=None, fallback_model=None, p
                                 emitted_idx = len(pieces)
                                 progress(partial_text)
                                 next_update = now + (.32 if size > 16384 else .12)
+                            if on_metrics and t_last - t_first >= 0.15 and now >= next_metric:
+                                next_metric = now + 0.35
+                                try:
+                                    _ot, _gm, _tps, _est = _compute_metrics(usage_completion, size + tool_stream_bytes, t_req_start, t_first, t_last)
+                                    if _tps > 0:
+                                        on_metrics(_ot, _gm, _tps, _est)
+                                except Exception:
+                                    pass
                         finish = choice.get('finish_reason') or finish
                 if stop.is_set():
                     raise HarborError('Envoi arrêté.')

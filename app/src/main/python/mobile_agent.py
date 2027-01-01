@@ -3695,11 +3695,18 @@ def _system_prompt(mode, sid=None, *, native=False, offered=None, current_user_t
     ]
     if mode in ('work','code'):
         pieces.append(
-            'Exécution structurée : commence par une courte phrase annonçant ton action puis appelle immédiatement l’outil dans la même réponse. '
-            'Regroupe les appels d’outils indépendants (jusqu’à 8 appels par réponse maximum) pour avancer rapidement sans boucles inutiles. '
-            'Pour les PDF longs, appelle read_file une seule fois sans limiter à quelques pages : il extrait le texte en une passe (suis next_page seulement si more=true). '
-            'Utilise todo pour suivre les tâches complexes et scratchpad pour conserver tes notes intermédiaires. '
-            'Termine par une synthèse claire et actionnable des résultats vérifiés, sans recopier les journaux bruts.'
+            'Exécution efficace : annonce brièvement ton action puis appelle immédiatement l’outil. '
+            'Regroupe les lectures indépendantes en parallèle (jusqu’à 8 appels). '
+            'Écris les fichiers complets en un seul appel write_file et regroupe les étapes shell dans un script ou une commande unique '
+            '(chaque appel bash a un coût de démarrage dans Linux/PRoot). '
+            'Pour les PDF longs, appelle read_file une fois sans limiter aux premières pages. '
+            'Termine par une synthèse claire et vérifiée, sans recopier les journaux bruts.'
+        )
+        pieces.append(
+            'Qualité & auto-vérification visuelle/audio (projets média, vidéo, UI, documents) : '
+            'pars d’une source de vérité unique (ex. JSON structuré liant pour chaque réplique/scène : locuteur, badge, voix, texte exact, durée mesurée) afin d’éviter toute désynchronisation ou mauvaise attribution. '
+            'Calcule les dimensions de texte, badges, sous-titres et formes à partir de leurs métriques réelles (ex. textbbox) avec marges et zones sûres sans aucun chevauchement. '
+            'Avant de conclure, vérifie le livrable réel : durées et synchronisation audio/vidéo (ex. ffprobe), absence de dépassement/chevauchement, cohérence narrative de bout en bout, et extraction d’images clés à contrôler visuellement.'
         )
     if 'subagent_run' in tools or 'subagent_parallel' in tools:
         pieces.append(
@@ -3718,12 +3725,9 @@ def _system_prompt(mode, sid=None, *, native=False, offered=None, current_user_t
         pieces.append('Recherche Web : ouvre les sources pertinentes via web_fetch, croise les faits et cite toujours les URL. Utilise http_json pour interroger proprement une API JSON HTTPS publique.')
     if 'memory_add' in tools:
         pieces.append(
-            'Mémoire cognitive proactive (TRÈS IMPORTANT) : tu dois apprendre à connaître l’utilisateur au fil des échanges. '
-            'À chaque message, repère activement et enregistre SANS attendre qu’on te le demande explicitement (en appelant memory_add dans ce même tour, en parallèle de ta réponse ou de tes autres outils) toute information utile et non sensible le concernant : '
-            'nom/prénom/pseudo, études, métier ou rôle, projets en cours, stack technique/outils/matériel, objectifs, habitudes de travail, préférences de style/ton/format/longueur, langue, contraintes récurrentes, centres d’intérêt, goûts ou aversions, contexte durable. '
-            'Consulte la mémoire personnelle déjà fournie ci-dessous : ne crée pas de doublon, et utilise memory_update (avec l’[id]) dès qu’un fait évolue ou doit être précisé. '
-            'Ne mentionne pas lourdement chaque enregistrement, reste naturel. '
-            'Sécurité stricte : n’enregistre JAMAIS de mot de passe, clé API, jeton, cookie, code de vérification, donnée bancaire ou détail purement éphémère.'
+            'Mémoire proactive : enregistre discrètement via memory_add (ou memory_update avec l’[id], sans doublon) les informations durables et utiles sur l’utilisateur '
+            '(identité, rôle, projets, outils, préférences de style/langue/format, habitudes, contraintes), sans attendre de demande explicite. '
+            'N’enregistre jamais de secret, mot de passe, clé API, jeton, cookie ou détail éphémère.'
         )
     if 'android_device' in tools:
         pieces.append('Contrôle Android rapide : appelle directement android_device (inutile de relire un skill). launch_app accepte directement un nom d’app (ex. "Chrome", "Paramètres") ou un package. Chaque action retourne déjà l’écran compact mis à jour (champ screen, nœuds compacts t/d/c=[x,y]) : n’appelle ui_snapshot que si nécessaire et utilise batch pour enchaîner plusieurs actions en un seul tour. Tu peux répéter scroll/tap/back si l’écran change réellement ; si une action reste sans effet, adapte ta stratégie de manière autonome (autre élément, sens inverse, wait_text). Respecte les refus et n’accède jamais aux mots de passe.')
@@ -3949,10 +3953,23 @@ _SESSION_CONTEXT = {}
 _SESSION_CONTEXT_LOCK = threading.Lock()
 
 
+_LIVE_BRIDGE_CLASS = None
+_LIVE_BRIDGE_TRIED = False
+
+
 def _emit_live(sid):
+    global _LIVE_BRIDGE_CLASS, _LIVE_BRIDGE_TRIED
+    if not _LIVE_BRIDGE_TRIED:
+        _LIVE_BRIDGE_TRIED = True
+        try:
+            from java import jclass
+            _LIVE_BRIDGE_CLASS = jclass('com.nemesis.apk.LiveProgressBridge')
+        except Exception:
+            _LIVE_BRIDGE_CLASS = None
+    if _LIVE_BRIDGE_CLASS is None:
+        return
     try:
-        from java import jclass
-        jclass('com.nemesis.apk.LiveProgressBridge').notify(str(sid))
+        _LIVE_BRIDGE_CLASS.notify(str(sid))
     except Exception:
         pass
 
@@ -4986,11 +5003,22 @@ def search_messages(query, limit=40):
     ])
 
 
+_BG_CACHE = {}
+_BG_CACHE_LOCK = threading.Lock()
+
+
 def active_background_jobs(session_id=''):
-    """Return currently running background commands (PRoot + SSH) for the live chat pill."""
+    """Return currently running background commands (PRoot) for the live chat pill, cached 1s."""
+    sid_key = str(session_id or '')
+    now = time.monotonic()
+    with _BG_CACHE_LOCK:
+        cached = _BG_CACHE.get(sid_key)
+        if cached and now - cached[0] < 1.0:
+            return cached[1]
     jobs = []
     try:
-        pr = proot_runtime.bg_list(session_id=str(session_id or ''))
+        raw = proot_runtime.bg_list(session_id=sid_key)
+        pr = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
         for j in (pr.get('jobs') or []):
             if str(j.get('status') or '') == 'running':
                 jobs.append({
@@ -5002,19 +5030,26 @@ def active_background_jobs(session_id=''):
                 })
     except Exception:
         pass
-    return _data({'ok': True, 'count': len(jobs), 'jobs': jobs})
+    encoded = _data({'ok': True, 'count': len(jobs), 'jobs': jobs})
+    with _BG_CACHE_LOCK:
+        _BG_CACHE[sid_key] = (now, encoded)
+    return encoded
 
 
 def bg_logs_preview(job_id, tail_lines=80):
     try:
-        return _data(proot_runtime.bg_logs(str(job_id or ''), tail_lines=int(tail_lines or 80)))
+        raw = proot_runtime.bg_logs(str(job_id or ''), tail_lines=int(tail_lines or 80))
+        return raw if isinstance(raw, str) else _data(raw)
     except Exception as exc:
         return _data({'success': False, 'error': str(exc)[:240]})
 
 
 def bg_stop_job(job_id):
     try:
-        return _data(proot_runtime.bg_stop(str(job_id or ''), force=False))
+        raw = proot_runtime.bg_stop(str(job_id or ''), force=False)
+        with _BG_CACHE_LOCK:
+            _BG_CACHE.clear()
+        return raw if isinstance(raw, str) else _data(raw)
     except Exception as exc:
         return _data({'success': False, 'error': str(exc)[:240]})
 
