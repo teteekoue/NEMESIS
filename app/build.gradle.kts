@@ -29,8 +29,8 @@ android {
     ndk {
       abiFilters += nemesisAbiFilters
     }
-    versionCode = 35
-    versionName = "1.0.4"
+    versionCode = 36
+    versionName = "1.0.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
